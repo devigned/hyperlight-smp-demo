@@ -230,6 +230,91 @@ pub struct HostStepMetrics {
     pub host_callbacks: u64,
 }
 
+/// Per-port Hyperlight KVM SMP exit, MSI, IPI-coalescing, and dormant-AP counters
+/// read from `AppSandbox::kvm_smp_exit_stats()` outside timed intervals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmpPortStats {
+    pub host_calls: u64,
+    pub vm_exits: u64,
+    pub virtq_notify_exits: u64,
+    pub halt_exits: u64,
+    pub start_vcpu_exits: u64,
+    pub send_ipi_exits: u64,
+    pub park_vcpu_exits: u64,
+    pub kick_eintr_exits: u64,
+    pub scalar_out_retirements: u64,
+    pub signal_msis: u64,
+    pub coalesced_ipis: u64,
+    pub dormant_ap_epochs: u64,
+}
+
+impl From<hyperlight_unikraft::KvmSmpExitStats> for SmpPortStats {
+    fn from(s: hyperlight_unikraft::KvmSmpExitStats) -> Self {
+        Self {
+            host_calls: s.host_calls,
+            vm_exits: s.vm_exits,
+            virtq_notify_exits: s.virtq_notify_exits,
+            halt_exits: s.halt_exits,
+            start_vcpu_exits: s.start_vcpu_exits,
+            send_ipi_exits: s.send_ipi_exits,
+            park_vcpu_exits: s.park_vcpu_exits,
+            kick_eintr_exits: s.kick_eintr_exits,
+            scalar_out_retirements: s.scalar_out_retirements,
+            signal_msis: s.signal_msis,
+            coalesced_ipis: s.coalesced_ipis,
+            dormant_ap_epochs: s.dormant_ap_epochs,
+        }
+    }
+}
+
+impl SmpPortStats {
+    pub fn delta_since(self, earlier: Self) -> Self {
+        Self {
+            host_calls: self.host_calls.saturating_sub(earlier.host_calls),
+            vm_exits: self.vm_exits.saturating_sub(earlier.vm_exits),
+            virtq_notify_exits: self
+                .virtq_notify_exits
+                .saturating_sub(earlier.virtq_notify_exits),
+            halt_exits: self.halt_exits.saturating_sub(earlier.halt_exits),
+            start_vcpu_exits: self
+                .start_vcpu_exits
+                .saturating_sub(earlier.start_vcpu_exits),
+            send_ipi_exits: self.send_ipi_exits.saturating_sub(earlier.send_ipi_exits),
+            park_vcpu_exits: self.park_vcpu_exits.saturating_sub(earlier.park_vcpu_exits),
+            kick_eintr_exits: self
+                .kick_eintr_exits
+                .saturating_sub(earlier.kick_eintr_exits),
+            scalar_out_retirements: self
+                .scalar_out_retirements
+                .saturating_sub(earlier.scalar_out_retirements),
+            signal_msis: self.signal_msis.saturating_sub(earlier.signal_msis),
+            coalesced_ipis: self.coalesced_ipis.saturating_sub(earlier.coalesced_ipis),
+            dormant_ap_epochs: self
+                .dormant_ap_epochs
+                .saturating_sub(earlier.dormant_ap_epochs),
+        }
+    }
+
+    pub fn add_assign(&mut self, rhs: Self) {
+        self.host_calls = self.host_calls.saturating_add(rhs.host_calls);
+        self.vm_exits = self.vm_exits.saturating_add(rhs.vm_exits);
+        self.virtq_notify_exits = self
+            .virtq_notify_exits
+            .saturating_add(rhs.virtq_notify_exits);
+        self.halt_exits = self.halt_exits.saturating_add(rhs.halt_exits);
+        self.start_vcpu_exits = self.start_vcpu_exits.saturating_add(rhs.start_vcpu_exits);
+        self.send_ipi_exits = self.send_ipi_exits.saturating_add(rhs.send_ipi_exits);
+        self.park_vcpu_exits = self.park_vcpu_exits.saturating_add(rhs.park_vcpu_exits);
+        self.kick_eintr_exits = self.kick_eintr_exits.saturating_add(rhs.kick_eintr_exits);
+        self.scalar_out_retirements = self
+            .scalar_out_retirements
+            .saturating_add(rhs.scalar_out_retirements);
+        self.signal_msis = self.signal_msis.saturating_add(rhs.signal_msis);
+        self.coalesced_ipis = self.coalesced_ipis.saturating_add(rhs.coalesced_ipis);
+        self.dormant_ap_epochs = self.dormant_ap_epochs.saturating_add(rhs.dormant_ap_epochs);
+    }
+}
+
 /// `PausedMachine::serialized_byte_sizes()` breakdown and compression ratio vs dense RAM.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct PausedSizeMetrics {

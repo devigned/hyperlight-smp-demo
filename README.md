@@ -120,7 +120,7 @@ Compare a candidate run against a saved baseline:
 
 ## Dependencies
 
-Pinned upstream branches:
-- `devigned/hyperlight-unikraft` (`smp/kvm-stopped-machine`, `91f27a00f019ec431f8bbc97c39eb4869753ffeb`)
-- `devigned/hyperlight` (`smp/kvm-stopped-machine`, `6dac532ab75e7ca8f02220cafa52df80246d9d37`)
-- `devigned/unikraft` (`smp/kvm-stopped-machine`, `d78e7f834eafe14af819455ed0d649489e8d9d5e`)
+Pinned upstream revisions:
+- `devigned/hyperlight-unikraft` (`df0df89099cf44a7677ce3f71d6be6dc58f6d9e1`)
+- `devigned/hyperlight` (`24775feeac0bb437812035ed6dd97b7e0ce9fde2`)
+- `devigned/unikraft` (`70491f3ea7511d17a1d1a870ed554f77a145c935`)

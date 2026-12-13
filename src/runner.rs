@@ -20,7 +20,7 @@ use crate::cpio::{GUEST_DRIVER_ABS_PATH, pack_showcase_initrd};
 use crate::report::{BenchmarkCell, REPORT_SCHEMA_VERSION, SuiteReport};
 use crate::telemetry::{
     HostStepMetrics, KvmHardwareStats, LatencyStats, LifecycleTelemetry, PausedSizeMetrics,
-    ProcessCpuSample,
+    ProcessCpuSample, SmpPortStats,
 };
 
 /// Embedded x86-64 static-PIE guest benchmark binary compiled from `guest/smp_showcase_guest.rs`.
@@ -450,6 +450,7 @@ async fn run_standard_suite(
 
         let cpu_before = ProcessCpuSample::capture();
         let kvm_before = KvmHardwareStats::capture_current_process();
+        let smp_before = capture_smp_port_stats(&sb);
         let batch_t0 = Instant::now();
 
         for _ in 0..cfg.iterations {
@@ -489,6 +490,7 @@ async fn run_standard_suite(
         let batch_wall_s = batch_t0.elapsed().as_secs_f64().max(1e-9);
         let batch_wall_ms = batch_wall_s * 1_000.0;
         let kvm_after = KvmHardwareStats::capture_current_process();
+        let smp_after = capture_smp_port_stats(&sb);
         let cpu_after = ProcessCpuSample::capture();
 
         let wall_latency = LatencyStats::from_nanos(&samples_ns);
@@ -521,6 +523,7 @@ async fn run_standard_suite(
                 host_callbacks: cb_counter.load(Ordering::Acquire),
             },
             kvm_exits: kvm_after.delta_since(kvm_before),
+            smp_port_stats: smp_after.zip(smp_before).map(|(a, b)| a.delta_since(b)),
             lifecycle: (suite_name == "idle-step").then_some(LifecycleTelemetry {
                 startup_ms,
                 ..Default::default()
@@ -576,17 +579,24 @@ async fn run_move_suite(cfg: &RunConfig, initrd_path: &Path) -> Result<Vec<Bench
         let mut all_move_ns = Vec::with_capacity(moves);
 
         let mut kvm_accum = KvmHardwareStats::default();
+        let mut smp_accum = SmpPortStats::default();
+        let mut has_smp_stats = false;
         let mut step_turns = 1u64;
         let cpu_before = ProcessCpuSample::capture();
         let batch_t0 = Instant::now();
 
         let kvm_pre_submit = KvmHardwareStats::capture_current_process();
+        let smp_pre_submit = capture_smp_port_stats(&sb);
         sb.submit(Exec::Call {
             function: "move_epochs".to_owned(),
             input: format!("{moves}"),
         })?;
         kvm_accum
             .add_assign(KvmHardwareStats::capture_current_process().delta_since(kvm_pre_submit));
+        if let (Some(after), Some(before)) = (capture_smp_port_stats(&sb), smp_pre_submit) {
+            smp_accum.add_assign(after.delta_since(before));
+            has_smp_stats = true;
+        }
 
         let mut finished = false;
         for move_idx in 1..=moves {
@@ -627,6 +637,7 @@ async fn run_move_suite(cfg: &RunConfig, initrd_path: &Path) -> Result<Vec<Bench
             }
 
             let kvm_pre_step = KvmHardwareStats::capture_current_process();
+            let smp_pre_step = capture_smp_port_stats(&sb);
             match sb.step().await? {
                 Yield::Blocked { .. } => step_turns += 1,
                 Yield::CallDone => {
@@ -638,16 +649,26 @@ async fn run_move_suite(cfg: &RunConfig, initrd_path: &Path) -> Result<Vec<Bench
                     kvm_accum.add_assign(
                         KvmHardwareStats::capture_current_process().delta_since(kvm_pre_step),
                     );
+                    if let (Some(after), Some(before)) = (capture_smp_port_stats(&sb), smp_pre_step)
+                    {
+                        smp_accum.add_assign(after.delta_since(before));
+                        has_smp_stats = true;
+                    }
                     break;
                 }
                 other => bail!("unexpected yield at move {move_idx}/{moves}: {other:?}"),
             }
             kvm_accum
                 .add_assign(KvmHardwareStats::capture_current_process().delta_since(kvm_pre_step));
+            if let (Some(after), Some(before)) = (capture_smp_port_stats(&sb), smp_pre_step) {
+                smp_accum.add_assign(after.delta_since(before));
+                has_smp_stats = true;
+            }
         }
 
         while !finished {
             let kvm_pre_step = KvmHardwareStats::capture_current_process();
+            let smp_pre_step = capture_smp_port_stats(&sb);
             match sb.step().await? {
                 Yield::Blocked { .. } => step_turns += 1,
                 Yield::CallDone => {
@@ -658,6 +679,10 @@ async fn run_move_suite(cfg: &RunConfig, initrd_path: &Path) -> Result<Vec<Bench
             }
             kvm_accum
                 .add_assign(KvmHardwareStats::capture_current_process().delta_since(kvm_pre_step));
+            if let (Some(after), Some(before)) = (capture_smp_port_stats(&sb), smp_pre_step) {
+                smp_accum.add_assign(after.delta_since(before));
+                has_smp_stats = true;
+            }
         }
 
         let batch_wall_ms = batch_t0.elapsed().as_secs_f64() * 1_000.0;
@@ -706,6 +731,7 @@ async fn run_move_suite(cfg: &RunConfig, initrd_path: &Path) -> Result<Vec<Bench
                 host_callbacks: 0,
             },
             kvm_exits: kvm_accum,
+            smp_port_stats: has_smp_stats.then_some(smp_accum),
             lifecycle: Some(LifecycleTelemetry {
                 startup_ms,
                 capture_ms: (!capture_ns.is_empty()).then(|| LatencyStats::from_nanos(&capture_ns)),
@@ -746,6 +772,8 @@ async fn run_python_boot_suite(cfg: &RunConfig, py_cpio: &Path) -> Result<Vec<Be
 
         let mut boot_ns = Vec::with_capacity(boot_iters);
         let mut kvm_accum = KvmHardwareStats::default();
+        let mut smp_accum = SmpPortStats::default();
+        let mut has_smp_stats = false;
         let mut step_turns = 0u64;
         let cpu_before = ProcessCpuSample::capture();
         let batch_t0 = Instant::now();
@@ -770,6 +798,10 @@ async fn run_python_boot_suite(cfg: &RunConfig, py_cpio: &Path) -> Result<Vec<Be
             boot_ns.push(dt_ns);
             step_turns += 1;
             kvm_accum.add_assign(KvmHardwareStats::capture_current_process());
+            if let Some(smp_st) = capture_smp_port_stats(&sb) {
+                smp_accum.add_assign(smp_st);
+                has_smp_stats = true;
+            }
             if iter + 1 == boot_iters && vcpus >= 2 {
                 last_sb = Some(sb);
             } else {
@@ -849,6 +881,7 @@ async fn run_python_boot_suite(cfg: &RunConfig, py_cpio: &Path) -> Result<Vec<Be
                 host_callbacks: 0,
             },
             kvm_exits: kvm_accum,
+            smp_port_stats: has_smp_stats.then_some(smp_accum),
             lifecycle: Some(LifecycleTelemetry {
                 startup_ms: wall_latency.p50_ms,
                 capture_ms: (!capture_ns.is_empty()).then(|| LatencyStats::from_nanos(&capture_ns)),
@@ -915,6 +948,16 @@ fn make_showcase_builder(
     }
 
     Ok(builder)
+}
+
+#[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+fn capture_smp_port_stats(sb: &AppSandbox) -> Option<SmpPortStats> {
+    sb.kvm_smp_exit_stats().ok().map(SmpPortStats::from)
+}
+
+#[cfg(not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")))]
+fn capture_smp_port_stats(_sb: &AppSandbox) -> Option<SmpPortStats> {
+    None
 }
 
 #[cfg(all(feature = "kvm-smp", target_os = "linux", target_arch = "x86_64"))]

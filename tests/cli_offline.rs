@@ -59,6 +59,7 @@ fn make_synthetic_report(
                     halt_exits: 8,
                     ..Default::default()
                 },
+                smp_port_stats: None,
                 lifecycle: None,
             },
             BenchmarkCell {
@@ -97,6 +98,7 @@ fn make_synthetic_report(
                     halt_exits: 32,
                     ..Default::default()
                 },
+                smp_port_stats: None,
                 lifecycle: None,
             },
             BenchmarkCell {
@@ -122,6 +124,7 @@ fn make_synthetic_report(
                     exits,
                     ..Default::default()
                 },
+                smp_port_stats: None,
                 lifecycle: None,
             },
             BenchmarkCell {
@@ -151,6 +154,7 @@ fn make_synthetic_report(
                     exits: 140,
                     ..Default::default()
                 },
+                smp_port_stats: None,
                 lifecycle: Some(LifecycleTelemetry {
                     startup_ms: 12.5,
                     capture_ms: Some(LatencyStats::from_nanos(&[1_800_000; 8])),

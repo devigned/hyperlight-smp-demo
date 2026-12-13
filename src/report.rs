@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::telemetry::{
     HostStepMetrics, KvmHardwareStats, LatencyStats, LifecycleTelemetry, ProcessCpuMetrics,
+    SmpPortStats,
 };
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
@@ -45,6 +46,8 @@ pub struct BenchmarkCell {
     pub process_cpu: ProcessCpuMetrics,
     pub host_steps: HostStepMetrics,
     pub kvm_exits: KvmHardwareStats,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smp_port_stats: Option<SmpPortStats>,
     pub lifecycle: Option<LifecycleTelemetry>,
 }
 
@@ -272,6 +275,45 @@ pub fn format_markdown_report(report: &SuiteReport) -> String {
         }
     }
 
+    let smp_cells: Vec<&BenchmarkCell> = report
+        .cells
+        .iter()
+        .filter(|c| c.smp_port_stats.is_some())
+        .collect();
+    if !smp_cells.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n## Hyperlight SMP Per-Port Exit, MSI, & Dormant-AP Telemetry\n"
+        );
+        let _ = writeln!(
+            out,
+            "| Suite | vCPUs | VM Exits | VirtqNotify | Halt | SendIpi | ParkVcpu | Kick EINTR | Scalar OUT | Signal MSIs | Coalesced IPIs | Dormant AP Epochs |"
+        );
+        let _ = writeln!(
+            out,
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        );
+        for c in smp_cells {
+            let s = c.smp_port_stats.unwrap();
+            let _ = writeln!(
+                out,
+                "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                c.suite,
+                c.vcpus,
+                s.vm_exits,
+                s.virtq_notify_exits,
+                s.halt_exits,
+                s.send_ipi_exits,
+                s.park_vcpu_exits,
+                s.kick_eintr_exits,
+                s.scalar_out_retirements,
+                s.signal_msis,
+                s.coalesced_ipis,
+                s.dormant_ap_epochs,
+            );
+        }
+    }
+
     out
 }
 
@@ -453,6 +495,7 @@ mod tests {
                 halt_exits: vcpus as u64 * 8,
                 ..Default::default()
             },
+            smp_port_stats: None,
             lifecycle: (suite == "move").then(|| LifecycleTelemetry {
                 startup_ms: 14.0,
                 capture_ms: Some(LatencyStats::from_nanos(&[2_200_000])),
