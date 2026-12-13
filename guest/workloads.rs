@@ -1,0 +1,1626 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Guest benchmark workloads for `1, 2, 4, 8` vCPUs over `/dev/hlcall`.
+
+use core::hint::spin_loop;
+use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use crate::runtime::{
+    AF_INET, BufWriter, EIO, PAGE_SIZE, SockaddrIn, clock_monotonic_ns, close_fd, current_cpu,
+    exit_process, exit_thread, fstat_len, futex_wait, futex_wake, hl_host_call, join_thread,
+    madvise_dontneed, mmap_anon, munmap_anon, nanosleep_ns, open_path, parse_u64, pipe2_cloexec,
+    pread_exact, rdtsc_ordered, read_exact, read_some, read_to_end, set_result, spawn_thread,
+    spawn_vfork_execve, split_ws, udp_recvfrom, udp_sendto, udp_socket, waitpid_exact, write_all,
+    yield_now,
+};
+
+pub const SELF_EXE: &[u8] = b"/usr/local/bin/smp_showcase_guest\0";
+
+const MAX_VCPUS: usize = 8;
+const MAX_SKEW_TASKS: usize = 4 * MAX_VCPUS; // 32
+const MAX_PIPES: usize = 4;
+const MAX_PIPE_SLOTS: usize = MAX_PIPES * 3; // 12
+
+const TILE_SIDE: usize = 64;
+const TILE_PIXELS: usize = TILE_SIDE * TILE_SIDE;
+const TILE_BYTES: usize = TILE_PIXELS * 4;
+const MANDEL_MAX_ITER: u32 = 192;
+
+const PIPELINE_STREAM_BYTES: u64 = 32_768;
+const HOSTIO_CHUNK_BYTES: usize = 16_384;
+const HOSTNET_DGRAM_BYTES: usize = 1024;
+
+// ── Shared deterministic mixing primitives ──────────────────────────────
+
+#[inline(always)]
+fn mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[inline(always)]
+fn xorshift64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    if x == 0 {
+        x = 0x9e37_79b9_7f4a_7c15;
+    }
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+#[inline(always)]
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        h ^= u64::from(bytes[i]);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    h
+}
+
+/// Fixed-point Q4.28 Mandelbrot tile kernel over `64x64` pixels.
+/// Writes pixel escape signatures to `out_words` (when provided) and returns
+/// `(order_independent_tile_digest, total_inner_ops)`.
+fn render_mandelbrot_tile(tile_id: u64, mut out_words: Option<&mut [u32]>) -> (u64, u64) {
+    // Sweep across the seahorse valley `[-0.82..-0.66, 0.08..0.24]` parameterized by `tile_id`.
+    let band_x = ((tile_id % 16) as i64) * 0x0018_0000;
+    let band_y = (((tile_id / 16) % 16) as i64) * 0x0018_0000;
+    let x0_base: i64 = -0x0d20_0000 + band_x; // ~ -0.8203 in Q4.28
+    let y0_base: i64 = 0x0140_0000 + band_y; // ~ +0.0781 in Q4.28
+    let step: i64 = 0x0000_9800;
+
+    let mut tile_hash = 0xcbf2_9ce4_8422_2325u64 ^ mix64(tile_id.wrapping_add(1));
+    let mut ops = 0u64;
+
+    let mut py = 0usize;
+    while py < TILE_SIDE {
+        let ci = y0_base + (py as i64) * step;
+        let mut px = 0usize;
+        while px < TILE_SIDE {
+            let cr = x0_base + (px as i64) * step;
+            let mut zr: i64 = 0;
+            let mut zi: i64 = 0;
+            let mut iter: u32 = 0;
+            while iter < MANDEL_MAX_ITER {
+                let zr2 = (zr * zr) >> 28;
+                let zi2 = (zi * zi) >> 28;
+                if zr2 + zi2 > (4i64 << 28) {
+                    break;
+                }
+                zi = ((zr * zi) >> 27) + ci;
+                zr = zr2 - zi2 + cr;
+                iter += 1;
+            }
+            ops += u64::from(iter) + 1;
+            let orbit_sig = (((zr as u64) >> 12) ^ ((zi as u64) >> 8)) as u32;
+            let word = (iter << 20) ^ (orbit_sig & 0x000f_ffff);
+            if let Some(ref mut slice) = out_words {
+                slice[py * TILE_SIDE + px] = word;
+            }
+            tile_hash ^= u64::from(word);
+            tile_hash = tile_hash.wrapping_mul(0x0000_0100_0000_01b3);
+            px += 1;
+        }
+        py += 1;
+    }
+
+    (
+        mix64(tile_hash ^ tile_id.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+        ops,
+    )
+}
+
+fn format_ok_line(
+    result_buf: &mut [u8],
+    cmd: &[u8],
+    vcpus: usize,
+    ns: u64,
+    cycles: u64,
+    ops: u64,
+    bytes: u64,
+    eio: u64,
+    digest: u64,
+    cpus: u32,
+    extra: Option<(&[u8], u64)>,
+) -> (i32, usize) {
+    let mut line = [0u8; 320];
+    let mut w = BufWriter::new(&mut line);
+    w.push_bytes(b"ok cmd=");
+    w.push_bytes(cmd);
+    w.push_bytes(b" vcpus=");
+    w.push_u64(vcpus as u64);
+    w.push_bytes(b" ns=");
+    w.push_u64(ns);
+    w.push_bytes(b" cycles=");
+    w.push_u64(cycles);
+    w.push_bytes(b" ops=");
+    w.push_u64(ops);
+    w.push_bytes(b" bytes=");
+    w.push_u64(bytes);
+    w.push_bytes(b" eio=");
+    w.push_u64(eio);
+    w.push_bytes(b" digest=0x");
+    w.push_hex64(digest);
+    w.push_bytes(b" cpus=0x");
+    w.push_hex64(u64::from(cpus));
+    if let Some((k, v)) = extra {
+        w.push_bytes(b" ");
+        w.push_bytes(k);
+        w.push_bytes(b"=");
+        w.push_u64(v);
+    }
+    w.push_bytes(b"\n");
+    let res_len = set_result(result_buf, w.as_slice());
+    (0, res_len)
+}
+
+// ── 1. compute_balanced: parallel Mandelbrot + shared-memory digest ─────
+
+static CB_STACKS: [AtomicUsize; MAX_VCPUS] = [const { AtomicUsize::new(0) }; MAX_VCPUS];
+static CB_PTIDS: [AtomicI32; MAX_VCPUS] = [const { AtomicI32::new(0) }; MAX_VCPUS];
+static CB_CTIDS: [AtomicI32; MAX_VCPUS] = [const { AtomicI32::new(0) }; MAX_VCPUS];
+
+static CB_VCPUS: AtomicUsize = AtomicUsize::new(1);
+static CB_TILES: AtomicUsize = AtomicUsize::new(0);
+static CB_BUF_PTR: AtomicUsize = AtomicUsize::new(0);
+static CB_DIGEST: AtomicU64 = AtomicU64::new(0);
+static CB_OPS: AtomicU64 = AtomicU64::new(0);
+static CB_CPUS: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn cb_worker_entry(tid: usize) -> ! {
+    let vcpus = CB_VCPUS.load(Ordering::Acquire);
+    let tiles = CB_TILES.load(Ordering::Acquire);
+    let base_ptr = CB_BUF_PTR.load(Ordering::Acquire) as *mut u32;
+    let per_worker = tiles / vcpus;
+    let start_tile = tid * per_worker;
+    let end_tile = if tid + 1 == vcpus {
+        tiles
+    } else {
+        start_tile + per_worker
+    };
+
+    CB_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+
+    let mut local_digest = 0u64;
+    let mut local_ops = 0u64;
+    let mut t = start_tile;
+    while t < end_tile {
+        let slice =
+            unsafe { core::slice::from_raw_parts_mut(base_ptr.add(t * TILE_PIXELS), TILE_PIXELS) };
+        let (d, ops) = render_mandelbrot_tile(t as u64, Some(slice));
+        local_digest ^= d;
+        local_ops += ops;
+        t += 1;
+    }
+
+    CB_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+    CB_DIGEST.fetch_xor(local_digest, Ordering::AcqRel);
+    CB_OPS.fetch_add(local_ops, Ordering::AcqRel);
+    exit_thread(0)
+}
+
+pub fn run_compute_balanced(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
+    let (a0, a1) = split_ws(args);
+    let Some(vcpus_u64) = parse_u64(a0) else {
+        return (10, 0);
+    };
+    let tiles = parse_u64(a1).unwrap_or(64) as usize;
+    let vcpus = vcpus_u64 as usize;
+    if !(1..=MAX_VCPUS).contains(&vcpus) || tiles == 0 || !tiles.is_multiple_of(vcpus) {
+        return (11, 0);
+    }
+
+    let total_bytes = tiles * TILE_BYTES;
+    let Ok(buf_ptr) = mmap_anon(total_bytes) else {
+        return (12, 0);
+    };
+
+    CB_VCPUS.store(vcpus, Ordering::Release);
+    CB_TILES.store(tiles, Ordering::Release);
+    CB_BUF_PTR.store(buf_ptr as usize, Ordering::Release);
+    CB_DIGEST.store(0, Ordering::Release);
+    CB_OPS.store(0, Ordering::Release);
+    CB_CPUS.store(0, Ordering::Release);
+
+    let t0_ns = clock_monotonic_ns();
+    let t0_cyc = rdtsc_ordered();
+
+    let mut w = 0usize;
+    while w < vcpus {
+        if !spawn_thread(
+            &CB_STACKS[w],
+            &CB_PTIDS[w],
+            &CB_CTIDS[w],
+            cb_worker_entry,
+            w,
+        ) {
+            let mut j = 0;
+            while j < w {
+                join_thread(&CB_CTIDS[j]);
+                j += 1;
+            }
+            let _ = munmap_anon(buf_ptr, total_bytes);
+            return (13, 0);
+        }
+        w += 1;
+    }
+    w = 0;
+    while w < vcpus {
+        join_thread(&CB_CTIDS[w]);
+        w += 1;
+    }
+
+    let dt_cyc = rdtsc_ordered().saturating_sub(t0_cyc);
+    let dt_ns = clock_monotonic_ns().saturating_sub(t0_ns);
+
+    let _ = munmap_anon(buf_ptr, total_bytes);
+
+    format_ok_line(
+        result_buf,
+        b"compute_balanced",
+        vcpus,
+        dt_ns,
+        dt_cyc,
+        CB_OPS.load(Ordering::Acquire),
+        total_bytes as u64,
+        0,
+        CB_DIGEST.load(Ordering::Acquire),
+        CB_CPUS.load(Ordering::Acquire),
+        None,
+    )
+}
+
+// ── 2. compute_skewed: 4*vcpus tasks, every 4th task 16x heavier ────────
+
+static SK_STACKS: [AtomicUsize; MAX_SKEW_TASKS] = [const { AtomicUsize::new(0) }; MAX_SKEW_TASKS];
+static SK_PTIDS: [AtomicI32; MAX_SKEW_TASKS] = [const { AtomicI32::new(0) }; MAX_SKEW_TASKS];
+static SK_CTIDS: [AtomicI32; MAX_SKEW_TASKS] = [const { AtomicI32::new(0) }; MAX_SKEW_TASKS];
+
+static SK_VCPUS: AtomicUsize = AtomicUsize::new(1);
+static SK_UNIT: AtomicUsize = AtomicUsize::new(1);
+static SK_DIGEST: AtomicU64 = AtomicU64::new(0);
+static SK_OPS: AtomicU64 = AtomicU64::new(0);
+static SK_CPUS: AtomicU32 = AtomicU32::new(0);
+static SK_CPU_TILES: [AtomicU64; MAX_VCPUS] = [const { AtomicU64::new(0) }; MAX_VCPUS];
+
+extern "C" fn sk_task_entry(task_idx: usize) -> ! {
+    let vcpus = SK_VCPUS.load(Ordering::Acquire);
+    let unit = SK_UNIT.load(Ordering::Acquire);
+    let group = task_idx / 4;
+    let rem = task_idx % 4;
+    let group_base = group * 19 * unit;
+    let (start_tile, count) = if rem < 3 {
+        (group_base + rem * unit, unit)
+    } else {
+        (group_base + 3 * unit, 16 * unit)
+    };
+
+    let cpu = current_cpu(vcpus) as usize;
+    SK_CPUS.fetch_or(1u32 << cpu, Ordering::AcqRel);
+    SK_CPU_TILES[cpu].fetch_add(count as u64, Ordering::AcqRel);
+
+    let mut local_digest = 0u64;
+    let mut local_ops = 0u64;
+    let mut t = 0usize;
+    while t < count {
+        let (d, ops) = render_mandelbrot_tile((start_tile + t) as u64, None);
+        local_digest ^= d;
+        local_ops += ops;
+        // Periodically yield on cooperative schedcoop so co-resident light/heavy
+        // tasks on the same vCPU make fair forward progress.
+        if (t & 3) == 3 {
+            yield_now();
+        }
+        t += 1;
+    }
+
+    SK_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+    SK_DIGEST.fetch_xor(local_digest, Ordering::AcqRel);
+    SK_OPS.fetch_add(local_ops, Ordering::AcqRel);
+    exit_thread(0)
+}
+
+pub fn run_compute_skewed(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
+    let (a0, a1) = split_ws(args);
+    let Some(vcpus_u64) = parse_u64(a0) else {
+        return (20, 0);
+    };
+    let base_units = parse_u64(a1).unwrap_or(8) as usize;
+    let vcpus = vcpus_u64 as usize;
+    if !(1..=MAX_VCPUS).contains(&vcpus) || base_units == 0 || !base_units.is_multiple_of(vcpus) {
+        return (21, 0);
+    }
+
+    let unit = base_units / vcpus;
+    let total_tasks = 4 * vcpus;
+    let total_tiles = (19 * base_units) as u64;
+
+    SK_VCPUS.store(vcpus, Ordering::Release);
+    SK_UNIT.store(unit, Ordering::Release);
+    SK_DIGEST.store(0, Ordering::Release);
+    SK_OPS.store(0, Ordering::Release);
+    SK_CPUS.store(0, Ordering::Release);
+    let mut c = 0usize;
+    while c < MAX_VCPUS {
+        SK_CPU_TILES[c].store(0, Ordering::Release);
+        c += 1;
+    }
+
+    let t0_ns = clock_monotonic_ns();
+    let t0_cyc = rdtsc_ordered();
+
+    let mut idx = 0usize;
+    while idx < total_tasks {
+        if !spawn_thread(
+            &SK_STACKS[idx],
+            &SK_PTIDS[idx],
+            &SK_CTIDS[idx],
+            sk_task_entry,
+            idx,
+        ) {
+            let mut j = 0;
+            while j < idx {
+                join_thread(&SK_CTIDS[j]);
+                j += 1;
+            }
+            return (22, 0);
+        }
+        idx += 1;
+    }
+    idx = 0;
+    while idx < total_tasks {
+        join_thread(&SK_CTIDS[idx]);
+        idx += 1;
+    }
+
+    let dt_cyc = rdtsc_ordered().saturating_sub(t0_cyc);
+    let dt_ns = clock_monotonic_ns().saturating_sub(t0_ns);
+
+    let mut max_cpu_tiles = 0u64;
+    c = 0;
+    while c < vcpus {
+        let got = SK_CPU_TILES[c].load(Ordering::Acquire);
+        if got > max_cpu_tiles {
+            max_cpu_tiles = got;
+        }
+        c += 1;
+    }
+    let max_cpu_pct = (max_cpu_tiles * 100) / total_tiles.max(1);
+
+    format_ok_line(
+        result_buf,
+        b"compute_skewed",
+        vcpus,
+        dt_ns,
+        dt_cyc,
+        SK_OPS.load(Ordering::Acquire),
+        total_tiles * (TILE_BYTES as u64),
+        0,
+        SK_DIGEST.load(Ordering::Acquire),
+        SK_CPUS.load(Ordering::Acquire),
+        Some((b"max_cpu_pct", max_cpu_pct)),
+    )
+}
+
+// ── 3. proc_pipeline: lock-free concurrent vfork+execve 3-stage pipes ───
+
+static PP_STACKS: [AtomicUsize; MAX_PIPE_SLOTS] = [const { AtomicUsize::new(0) }; MAX_PIPE_SLOTS];
+static PP_VFORK_STACKS: [AtomicUsize; MAX_PIPE_SLOTS] =
+    [const { AtomicUsize::new(0) }; MAX_PIPE_SLOTS];
+static PP_PTIDS: [AtomicI32; MAX_PIPE_SLOTS] = [const { AtomicI32::new(0) }; MAX_PIPE_SLOTS];
+static PP_CTIDS: [AtomicI32; MAX_PIPE_SLOTS] = [const { AtomicI32::new(0) }; MAX_PIPE_SLOTS];
+static PP_KIND: [AtomicU32; MAX_PIPE_SLOTS] = [const { AtomicU32::new(0) }; MAX_PIPE_SLOTS];
+static PP_STDIN: [AtomicI32; MAX_PIPE_SLOTS] = [const { AtomicI32::new(-1) }; MAX_PIPE_SLOTS];
+static PP_STDOUT: [AtomicI32; MAX_PIPE_SLOTS] = [const { AtomicI32::new(-1) }; MAX_PIPE_SLOTS];
+static PP_SEED: [AtomicU64; MAX_PIPE_SLOTS] = [const { AtomicU64::new(0) }; MAX_PIPE_SLOTS];
+static PP_VCPUS: AtomicUsize = AtomicUsize::new(1);
+static PP_CPUS: AtomicU32 = AtomicU32::new(0);
+static PP_ERR: AtomicU64 = AtomicU64::new(0);
+
+#[inline(always)]
+fn transform_byte(b: u8, seed: u64, idx: u64) -> u8 {
+    b.rotate_left(3) ^ ((seed as u8).wrapping_add((idx & 0xff) as u8))
+}
+
+fn expected_pipeline_fnv(seed: u64, nbytes: u64) -> u64 {
+    let mut rng = seed;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut idx = 0u64;
+    while idx < nbytes {
+        let word = xorshift64(&mut rng).to_le_bytes();
+        let mut k = 0usize;
+        while k < 8 && idx < nbytes {
+            let b = transform_byte(word[k], seed, idx);
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            idx += 1;
+            k += 1;
+        }
+    }
+    hash
+}
+
+pub fn run_stage_emit_child(seed: u64, nbytes: u64) -> ! {
+    let cpu_mask = 1u32 << current_cpu(MAX_VCPUS);
+    if !write_all(1, &cpu_mask.to_le_bytes()) {
+        exit_process(50);
+    }
+    let mut rng = seed;
+    let mut chunk = [0u8; 512];
+    let mut sent = 0u64;
+    while sent < nbytes {
+        let want = ((nbytes - sent) as usize).min(chunk.len());
+        let mut pos = 0usize;
+        while pos < want {
+            let word = xorshift64(&mut rng).to_le_bytes();
+            let take = (want - pos).min(8);
+            chunk[pos..pos + take].copy_from_slice(&word[..take]);
+            pos += take;
+        }
+        if !write_all(1, &chunk[..want]) {
+            exit_process(51);
+        }
+        sent += want as u64;
+    }
+    exit_process(0)
+}
+
+pub fn run_stage_transform_child(seed: u64) -> ! {
+    let mut hdr = [0u8; 4];
+    if !read_exact(0, &mut hdr) {
+        exit_process(52);
+    }
+    let cpu_mask = u32::from_le_bytes(hdr) | (1u32 << current_cpu(MAX_VCPUS));
+    if !write_all(1, &cpu_mask.to_le_bytes()) {
+        exit_process(53);
+    }
+    let mut chunk = [0u8; 512];
+    let mut idx = 0u64;
+    loop {
+        let n = read_some(0, &mut chunk);
+        if n < 0 {
+            exit_process(52);
+        }
+        if n == 0 {
+            break;
+        }
+        let n = n as usize;
+        let mut i = 0usize;
+        while i < n {
+            chunk[i] = transform_byte(chunk[i], seed, idx);
+            idx += 1;
+            i += 1;
+        }
+        if !write_all(1, &chunk[..n]) {
+            exit_process(53);
+        }
+    }
+    exit_process(0)
+}
+
+pub fn run_stage_verify_child() -> ! {
+    let mut hdr = [0u8; 4];
+    if !read_exact(0, &mut hdr) {
+        exit_process(54);
+    }
+    let mut cpu_mask = u32::from_le_bytes(hdr) | (1u32 << current_cpu(MAX_VCPUS));
+    let mut chunk = [0u8; 512];
+    let mut total_bytes = 0u64;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    loop {
+        let n = read_some(0, &mut chunk);
+        if n < 0 {
+            exit_process(54);
+        }
+        if n == 0 {
+            break;
+        }
+        let n = n as usize;
+        let mut i = 0usize;
+        while i < n {
+            hash ^= u64::from(chunk[i]);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            i += 1;
+        }
+        total_bytes += n as u64;
+    }
+    cpu_mask |= 1u32 << current_cpu(MAX_VCPUS);
+    let mut out = [0u8; 20];
+    out[0..8].copy_from_slice(&total_bytes.to_le_bytes());
+    out[8..16].copy_from_slice(&hash.to_le_bytes());
+    out[16..20].copy_from_slice(&cpu_mask.to_le_bytes());
+    if !write_all(1, &out) {
+        exit_process(55);
+    }
+    exit_process(0)
+}
+
+extern "C" fn pp_launcher_entry(slot: usize) -> ! {
+    let vcpus = PP_VCPUS.load(Ordering::Acquire);
+    PP_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+
+    let kind = PP_KIND[slot].load(Ordering::Acquire);
+    let stdin_fd = PP_STDIN[slot].swap(-1, Ordering::AcqRel);
+    let stdout_fd = PP_STDOUT[slot].swap(-1, Ordering::AcqRel);
+    let seed = PP_SEED[slot].load(Ordering::Acquire);
+
+    let spawned = match kind {
+        0 => spawn_vfork_execve(
+            &PP_VFORK_STACKS[slot],
+            SELF_EXE,
+            stdin_fd,
+            stdout_fd,
+            b"--stage-emit\0",
+            Some(seed),
+            Some(PIPELINE_STREAM_BYTES),
+        ),
+        1 => spawn_vfork_execve(
+            &PP_VFORK_STACKS[slot],
+            SELF_EXE,
+            stdin_fd,
+            stdout_fd,
+            b"--stage-transform\0",
+            Some(seed),
+            None,
+        ),
+        _ => spawn_vfork_execve(
+            &PP_VFORK_STACKS[slot],
+            SELF_EXE,
+            stdin_fd,
+            stdout_fd,
+            b"--stage-verify\0",
+            None,
+            None,
+        ),
+    };
+
+    if stdin_fd >= 0 {
+        let _ = close_fd(stdin_fd as usize);
+    }
+    if stdout_fd >= 0 {
+        let _ = close_fd(stdout_fd as usize);
+    }
+
+    match spawned {
+        Ok(pid) => match waitpid_exact(pid) {
+            Ok(0) => {}
+            Ok(code) => {
+                let _ = PP_ERR.compare_exchange(
+                    0,
+                    0x8100 | (code as u64),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            Err(err) => {
+                let _ = PP_ERR.compare_exchange(
+                    0,
+                    0x8200 | (err as u64),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        },
+        Err(err) => {
+            let _ = PP_ERR.compare_exchange(
+                0,
+                0x8000 | (err as u64),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    PP_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+    exit_thread(0)
+}
+
+fn close_unclaimed_pp_fds(count: usize) {
+    let mut s = 0usize;
+    while s < count {
+        let infd = PP_STDIN[s].swap(-1, Ordering::AcqRel);
+        if infd >= 0 {
+            let _ = close_fd(infd as usize);
+        }
+        let outfd = PP_STDOUT[s].swap(-1, Ordering::AcqRel);
+        if outfd >= 0 {
+            let _ = close_fd(outfd as usize);
+        }
+        s += 1;
+    }
+}
+
+pub fn run_proc_pipeline(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
+    let (a0, a1) = split_ws(args);
+    let Some(vcpus_u64) = parse_u64(a0) else {
+        return (30, 0);
+    };
+    let total_pipes = parse_u64(a1).unwrap_or(16) as usize;
+    let vcpus = vcpus_u64 as usize;
+    if !(1..=MAX_VCPUS).contains(&vcpus) || total_pipes == 0 || !total_pipes.is_multiple_of(vcpus) {
+        return (31, 0);
+    }
+
+    let pipes_per_wave = vcpus.min(MAX_PIPES);
+    let waves = total_pipes / pipes_per_wave;
+    PP_VCPUS.store(vcpus, Ordering::Release);
+    PP_CPUS.store(0, Ordering::Release);
+    PP_ERR.store(0, Ordering::Release);
+
+    let mut digest_xor = 0u64;
+    let mut cpu_mask = 0u32;
+
+    let t0_ns = clock_monotonic_ns();
+    let t0_cyc = rdtsc_ordered();
+
+    let mut wave = 0usize;
+    while wave < waves {
+        let mut out_readers = [-1i32; MAX_PIPES];
+        let mut seeds = [0u64; MAX_PIPES];
+        let slots = pipes_per_wave * 3;
+
+        let mut p = 0usize;
+        while p < pipes_per_wave {
+            let mut p_ab = [-1i32; 2];
+            let mut p_bc = [-1i32; 2];
+            let mut p_out = [-1i32; 2];
+            if pipe2_cloexec(&mut p_ab) < 0
+                || pipe2_cloexec(&mut p_bc) < 0
+                || pipe2_cloexec(&mut p_out) < 0
+            {
+                close_unclaimed_pp_fds(p * 3);
+                let mut r = 0;
+                while r < p {
+                    if out_readers[r] >= 0 {
+                        let _ = close_fd(out_readers[r] as usize);
+                    }
+                    r += 1;
+                }
+                return (32, 0);
+            }
+
+            let seed = ((wave * pipes_per_wave + p + 1) as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+            seeds[p] = seed;
+            out_readers[p] = p_out[0];
+
+            let s0 = p * 3;
+            let s1 = s0 + 1;
+            let s2 = s0 + 2;
+
+            PP_KIND[s0].store(0, Ordering::Release);
+            PP_STDIN[s0].store(-1, Ordering::Release);
+            PP_STDOUT[s0].store(p_ab[1], Ordering::Release);
+            PP_SEED[s0].store(seed, Ordering::Release);
+
+            PP_KIND[s1].store(1, Ordering::Release);
+            PP_STDIN[s1].store(p_ab[0], Ordering::Release);
+            PP_STDOUT[s1].store(p_bc[1], Ordering::Release);
+            PP_SEED[s1].store(seed, Ordering::Release);
+
+            PP_KIND[s2].store(2, Ordering::Release);
+            PP_STDIN[s2].store(p_bc[0], Ordering::Release);
+            PP_STDOUT[s2].store(p_out[1], Ordering::Release);
+            PP_SEED[s2].store(seed, Ordering::Release);
+
+            p += 1;
+        }
+
+        let mut s = 0usize;
+        while s < slots {
+            if !spawn_thread(
+                &PP_STACKS[s],
+                &PP_PTIDS[s],
+                &PP_CTIDS[s],
+                pp_launcher_entry,
+                s,
+            ) {
+                close_unclaimed_pp_fds(slots);
+                let mut j = 0;
+                while j < s {
+                    join_thread(&PP_CTIDS[j]);
+                    j += 1;
+                }
+                let mut r = 0;
+                while r < pipes_per_wave {
+                    if out_readers[r] >= 0 {
+                        let _ = close_fd(out_readers[r] as usize);
+                    }
+                    r += 1;
+                }
+                return (33, 0);
+            }
+            s += 1;
+        }
+
+        p = 0;
+        let mut wave_failed = false;
+        while p < pipes_per_wave {
+            let mut summary = [0u8; 20];
+            let ok = read_to_end(out_readers[p] as usize, &mut summary).ok() == Some(20);
+            let _ = close_fd(out_readers[p] as usize);
+            if ok {
+                let got_bytes = u64::from_le_bytes([
+                    summary[0], summary[1], summary[2], summary[3], summary[4], summary[5],
+                    summary[6], summary[7],
+                ]);
+                let got_fnv = u64::from_le_bytes([
+                    summary[8],
+                    summary[9],
+                    summary[10],
+                    summary[11],
+                    summary[12],
+                    summary[13],
+                    summary[14],
+                    summary[15],
+                ]);
+                let got_cpus =
+                    u32::from_le_bytes([summary[16], summary[17], summary[18], summary[19]]);
+                let want_fnv = expected_pipeline_fnv(seeds[p], PIPELINE_STREAM_BYTES);
+                if got_bytes != PIPELINE_STREAM_BYTES || got_fnv != want_fnv {
+                    wave_failed = true;
+                } else {
+                    digest_xor ^= mix64(got_fnv ^ seeds[p]);
+                    cpu_mask |= if vcpus == 1 { 1 } else { got_cpus };
+                }
+            } else {
+                wave_failed = true;
+            }
+            p += 1;
+        }
+
+        s = 0;
+        while s < slots {
+            join_thread(&PP_CTIDS[s]);
+            s += 1;
+        }
+
+        if wave_failed || PP_ERR.load(Ordering::Acquire) != 0 {
+            return (34, 0);
+        }
+        wave += 1;
+    }
+
+    let dt_cyc = rdtsc_ordered().saturating_sub(t0_cyc);
+    let dt_ns = clock_monotonic_ns().saturating_sub(t0_ns);
+    cpu_mask |= PP_CPUS.load(Ordering::Acquire);
+
+    format_ok_line(
+        result_buf,
+        b"proc_pipeline",
+        vcpus,
+        dt_ns,
+        dt_cyc,
+        total_pipes as u64,
+        (total_pipes as u64) * PIPELINE_STREAM_BYTES,
+        0,
+        digest_xor,
+        cpu_mask,
+        None,
+    )
+}
+
+// ── 4. host_io: concurrent per-vCPU hostfs pread/fstat + BSP HLCALL_IOC_HOSTCALL ──
+
+const MAX_HIO_OPS: usize = 256;
+
+const SHARD_PATHS: [&[u8]; 8] = [
+    b"/mnt/hostio/shard_0.bin\0",
+    b"/mnt/hostio/shard_1.bin\0",
+    b"/mnt/hostio/shard_2.bin\0",
+    b"/mnt/hostio/shard_3.bin\0",
+    b"/mnt/hostio/shard_4.bin\0",
+    b"/mnt/hostio/shard_5.bin\0",
+    b"/mnt/hostio/shard_6.bin\0",
+    b"/mnt/hostio/shard_7.bin\0",
+];
+
+static HIO_STACKS: [AtomicUsize; MAX_VCPUS] = [const { AtomicUsize::new(0) }; MAX_VCPUS];
+static HIO_BUFS: [AtomicUsize; MAX_VCPUS] = [const { AtomicUsize::new(0) }; MAX_VCPUS];
+static HIO_PTIDS: [AtomicI32; MAX_VCPUS] = [const { AtomicI32::new(0) }; MAX_VCPUS];
+static HIO_CTIDS: [AtomicI32; MAX_VCPUS] = [const { AtomicI32::new(0) }; MAX_VCPUS];
+static HIO_HASHES: [AtomicU64; MAX_HIO_OPS] = [const { AtomicU64::new(0) }; MAX_HIO_OPS];
+
+static HIO_VCPUS: AtomicUsize = AtomicUsize::new(1);
+static HIO_TOTAL_OPS: AtomicUsize = AtomicUsize::new(0);
+static HIO_BYTES: AtomicU64 = AtomicU64::new(0);
+static HIO_EIO: AtomicU64 = AtomicU64::new(0);
+static HIO_ERR: AtomicU64 = AtomicU64::new(0);
+static HIO_CPUS: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn hio_worker_entry(tid: usize) -> ! {
+    let vcpus = HIO_VCPUS.load(Ordering::Acquire);
+    let total_ops = HIO_TOTAL_OPS.load(Ordering::Acquire);
+    let buf_ptr = HIO_BUFS[tid].load(Ordering::Acquire) as *mut u8;
+    let read_buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr, HOSTIO_CHUNK_BYTES) };
+
+    let per = total_ops / vcpus;
+    let start = tid * per;
+    let end = start + per;
+
+    HIO_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+
+    let mut local_bytes = 0u64;
+    let mut op = start;
+    while op < end {
+        let shard = op & 7;
+        let offset = (((op >> 3) & 3) * HOSTIO_CHUNK_BYTES) as u64;
+        match open_path(SHARD_PATHS[shard], false) {
+            Ok(fd) => {
+                match fstat_len(fd) {
+                    Ok(sz) if sz >= offset + (HOSTIO_CHUNK_BYTES as u64) => {}
+                    Err(rc) => {
+                        if rc == EIO {
+                            HIO_EIO.fetch_add(1, Ordering::AcqRel);
+                        }
+                        HIO_ERR.store(1, Ordering::Release);
+                        let _ = close_fd(fd);
+                        break;
+                    }
+                    _ => {
+                        HIO_ERR.store(2, Ordering::Release);
+                        let _ = close_fd(fd);
+                        break;
+                    }
+                }
+                match pread_exact(fd, read_buf, offset) {
+                    Ok(HOSTIO_CHUNK_BYTES) => {
+                        local_bytes += HOSTIO_CHUNK_BYTES as u64;
+                    }
+                    Err(rc) => {
+                        if rc == EIO {
+                            HIO_EIO.fetch_add(1, Ordering::AcqRel);
+                        }
+                        HIO_ERR.store(3, Ordering::Release);
+                        let _ = close_fd(fd);
+                        break;
+                    }
+                    _ => {
+                        HIO_ERR.store(4, Ordering::Release);
+                        let _ = close_fd(fd);
+                        break;
+                    }
+                }
+                let _ = close_fd(fd);
+            }
+            Err(rc) => {
+                if rc == EIO {
+                    HIO_EIO.fetch_add(1, Ordering::AcqRel);
+                }
+                HIO_ERR.store(5, Ordering::Release);
+                break;
+            }
+        }
+
+        HIO_HASHES[op].store(fnv1a_bytes(read_buf), Ordering::Release);
+        op += 1;
+    }
+
+    HIO_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+    HIO_BYTES.fetch_add(local_bytes, Ordering::AcqRel);
+    exit_thread(0)
+}
+
+pub fn run_host_io(hlcall_fd: usize, args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
+    let (a0, a1) = split_ws(args);
+    let Some(vcpus_u64) = parse_u64(a0) else {
+        return (40, 0);
+    };
+    let total_ops = parse_u64(a1).unwrap_or(64) as usize;
+    let vcpus = vcpus_u64 as usize;
+    if !(1..=MAX_VCPUS).contains(&vcpus)
+        || total_ops == 0
+        || total_ops > MAX_HIO_OPS
+        || !total_ops.is_multiple_of(vcpus)
+    {
+        return (41, 0);
+    }
+
+    let mut w = 0usize;
+    while w < vcpus {
+        if HIO_BUFS[w].load(Ordering::Acquire) == 0 {
+            let Ok(p) = mmap_anon(HOSTIO_CHUNK_BYTES) else {
+                return (42, 0);
+            };
+            HIO_BUFS[w].store(p as usize, Ordering::Release);
+        }
+        w += 1;
+    }
+
+    let mut idx = 0usize;
+    while idx < total_ops {
+        HIO_HASHES[idx].store(0, Ordering::Release);
+        idx += 1;
+    }
+
+    HIO_VCPUS.store(vcpus, Ordering::Release);
+    HIO_TOTAL_OPS.store(total_ops, Ordering::Release);
+    HIO_BYTES.store(0, Ordering::Release);
+    HIO_EIO.store(0, Ordering::Release);
+    HIO_ERR.store(0, Ordering::Release);
+    HIO_CPUS.store(0, Ordering::Release);
+
+    let t0_ns = clock_monotonic_ns();
+    let t0_cyc = rdtsc_ordered();
+
+    w = 0;
+    while w < vcpus {
+        if !spawn_thread(
+            &HIO_STACKS[w],
+            &HIO_PTIDS[w],
+            &HIO_CTIDS[w],
+            hio_worker_entry,
+            w,
+        ) {
+            let mut j = 0;
+            while j < w {
+                join_thread(&HIO_CTIDS[j]);
+                j += 1;
+            }
+            return (43, 0);
+        }
+        w += 1;
+    }
+
+    // `/dev/hlcall` `HLCALL_IOC_HOSTCALL` is BSP-only (`lcpu_idx == 0`); invoke
+    // `kv.hash` from this BSP reader thread concurrently while all `0..vcpus-1`
+    // worker threads drive synchronous `hostfs` reads across `G2H[cpu]`.
+    let mut reply_buf = [0u8; 128];
+    let mut inflight_key = [0u8; 32];
+    let mut ikw = BufWriter::new(&mut inflight_key);
+    ikw.push_bytes(b"inflight:");
+    ikw.push_u64(total_ops as u64);
+    let inflight_tag = match hl_host_call(hlcall_fd, b"kv.hash", ikw.as_slice(), &mut reply_buf) {
+        Ok(reply) => fnv1a_bytes(reply),
+        Err(rc) => {
+            if rc == EIO {
+                HIO_EIO.fetch_add(1, Ordering::AcqRel);
+            }
+            w = 0;
+            while w < vcpus {
+                join_thread(&HIO_CTIDS[w]);
+                w += 1;
+            }
+            return (44, 0);
+        }
+    };
+
+    w = 0;
+    while w < vcpus {
+        join_thread(&HIO_CTIDS[w]);
+        w += 1;
+    }
+
+    if HIO_ERR.load(Ordering::Acquire) != 0 {
+        return (44, 0);
+    }
+
+    let mut fs_acc = 0u64;
+    idx = 0;
+    while idx < total_ops {
+        let chunk_hash = HIO_HASHES[idx].load(Ordering::Acquire);
+        fs_acc ^= mix64(chunk_hash ^ (idx as u64));
+        idx += 1;
+    }
+
+    let mut final_key = [0u8; 40];
+    let mut fkw = BufWriter::new(&mut final_key);
+    fkw.push_bytes(b"final:");
+    fkw.push_hex64(fs_acc);
+    let final_tag = match hl_host_call(hlcall_fd, b"kv.hash", fkw.as_slice(), &mut reply_buf) {
+        Ok(reply) => fnv1a_bytes(reply),
+        Err(rc) => {
+            if rc == EIO {
+                HIO_EIO.fetch_add(1, Ordering::AcqRel);
+            }
+            return (45, 0);
+        }
+    };
+
+    let dt_cyc = rdtsc_ordered().saturating_sub(t0_cyc);
+    let dt_ns = clock_monotonic_ns().saturating_sub(t0_ns);
+    let digest = mix64(fs_acc ^ inflight_tag ^ final_tag);
+
+    format_ok_line(
+        result_buf,
+        b"host_io",
+        vcpus,
+        dt_ns,
+        dt_cyc,
+        total_ops as u64,
+        HIO_BYTES.load(Ordering::Acquire),
+        HIO_EIO.load(Ordering::Acquire),
+        digest,
+        HIO_CPUS.load(Ordering::Acquire),
+        None,
+    )
+}
+
+// ── 5. host_net: concurrent AP UDP loopback datagram round-trips ────────
+
+static HNET_STACKS: [AtomicUsize; MAX_VCPUS] = [const { AtomicUsize::new(0) }; MAX_VCPUS];
+static HNET_PTIDS: [AtomicI32; MAX_VCPUS] = [const { AtomicI32::new(0) }; MAX_VCPUS];
+static HNET_CTIDS: [AtomicI32; MAX_VCPUS] = [const { AtomicI32::new(0) }; MAX_VCPUS];
+
+static HNET_VCPUS: AtomicUsize = AtomicUsize::new(1);
+static HNET_PORT: AtomicU32 = AtomicU32::new(0);
+static HNET_TOTAL: AtomicUsize = AtomicUsize::new(0);
+static HNET_DIGEST: AtomicU64 = AtomicU64::new(0);
+static HNET_BYTES: AtomicU64 = AtomicU64::new(0);
+static HNET_ERRS: AtomicU64 = AtomicU64::new(0);
+static HNET_CPUS: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn hnet_worker_entry(tid: usize) -> ! {
+    let vcpus = HNET_VCPUS.load(Ordering::Acquire);
+    let port = HNET_PORT.load(Ordering::Acquire) as u16;
+    let total = HNET_TOTAL.load(Ordering::Acquire);
+    let per = total / vcpus;
+    let start = tid * per;
+    let end = start + per;
+
+    HNET_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+
+    let sock = match udp_socket() {
+        Ok(fd) => fd,
+        Err(_) => {
+            HNET_ERRS.fetch_add(1, Ordering::AcqRel);
+            exit_thread(0);
+        }
+    };
+
+    let dest = SockaddrIn {
+        sin_family: AF_INET,
+        sin_port: port.to_be(),
+        sin_addr: 0x7f00_0001u32.to_be(),
+        sin_zero: [0u8; 8],
+    };
+
+    let mut tx = [0u8; HOSTNET_DGRAM_BYTES];
+    let mut rx = [0u8; HOSTNET_DGRAM_BYTES];
+    let mut local_digest = 0u64;
+    let mut local_bytes = 0u64;
+
+    let mut seq = start;
+    while seq < end {
+        tx[0..4].copy_from_slice(&(seq as u32).to_le_bytes());
+        let mut i = 4usize;
+        while i < HOSTNET_DGRAM_BYTES {
+            tx[i] = ((seq * 29 + i * 17 + 11) & 0xff) as u8;
+            i += 1;
+        }
+        if udp_sendto(sock, &tx, &dest) != Ok(HOSTNET_DGRAM_BYTES) {
+            HNET_ERRS.fetch_add(1, Ordering::AcqRel);
+            break;
+        }
+        if udp_recvfrom(sock, &mut rx) != Ok(HOSTNET_DGRAM_BYTES) || rx != tx {
+            HNET_ERRS.fetch_add(1, Ordering::AcqRel);
+            break;
+        }
+        local_bytes += (2 * HOSTNET_DGRAM_BYTES) as u64;
+        local_digest ^= mix64(fnv1a_bytes(&rx) ^ (seq as u64));
+        seq += 1;
+    }
+
+    let _ = close_fd(sock);
+    HNET_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+    HNET_DIGEST.fetch_xor(local_digest, Ordering::AcqRel);
+    HNET_BYTES.fetch_add(local_bytes, Ordering::AcqRel);
+    exit_thread(0)
+}
+
+pub fn run_host_net(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
+    let (a0, rest) = split_ws(args);
+    let (a1, a2) = split_ws(rest);
+    let (Some(vcpus_u64), Some(port_u64)) = (parse_u64(a0), parse_u64(a1)) else {
+        return (50, 0);
+    };
+    let total = parse_u64(a2).unwrap_or(64) as usize;
+    let vcpus = vcpus_u64 as usize;
+    if !(1..=MAX_VCPUS).contains(&vcpus)
+        || port_u64 == 0
+        || port_u64 > 65_535
+        || total == 0
+        || !total.is_multiple_of(vcpus)
+    {
+        return (51, 0);
+    }
+
+    HNET_VCPUS.store(vcpus, Ordering::Release);
+    HNET_PORT.store(port_u64 as u32, Ordering::Release);
+    HNET_TOTAL.store(total, Ordering::Release);
+    HNET_DIGEST.store(0, Ordering::Release);
+    HNET_BYTES.store(0, Ordering::Release);
+    HNET_ERRS.store(0, Ordering::Release);
+    HNET_CPUS.store(0, Ordering::Release);
+
+    let t0_ns = clock_monotonic_ns();
+    let t0_cyc = rdtsc_ordered();
+
+    let mut w = 0usize;
+    while w < vcpus {
+        if !spawn_thread(
+            &HNET_STACKS[w],
+            &HNET_PTIDS[w],
+            &HNET_CTIDS[w],
+            hnet_worker_entry,
+            w,
+        ) {
+            let mut j = 0;
+            while j < w {
+                join_thread(&HNET_CTIDS[j]);
+                j += 1;
+            }
+            return (52, 0);
+        }
+        w += 1;
+    }
+    w = 0;
+    while w < vcpus {
+        join_thread(&HNET_CTIDS[w]);
+        w += 1;
+    }
+
+    let dt_cyc = rdtsc_ordered().saturating_sub(t0_cyc);
+    let dt_ns = clock_monotonic_ns().saturating_sub(t0_ns);
+
+    if HNET_ERRS.load(Ordering::Acquire) != 0 {
+        return (53, 0);
+    }
+
+    format_ok_line(
+        result_buf,
+        b"host_net",
+        vcpus,
+        dt_ns,
+        dt_cyc,
+        total as u64,
+        HNET_BYTES.load(Ordering::Acquire),
+        0,
+        HNET_DIGEST.load(Ordering::Acquire),
+        HNET_CPUS.load(Ordering::Acquire),
+        None,
+    )
+}
+
+// ── 6. stateful_step & live-move persistent multi-MiB working set ───────
+
+const STATEFUL_CMD_INIT: u32 = 1;
+const STATEFUL_CMD_EPOCH: u32 = 2;
+const STATEFUL_CMD_EXIT: u32 = 3;
+
+static ST_STACKS: [AtomicUsize; MAX_VCPUS] = [const { AtomicUsize::new(0) }; MAX_VCPUS];
+static ST_PTIDS: [AtomicI32; MAX_VCPUS] = [const { AtomicI32::new(0) }; MAX_VCPUS];
+static ST_CTIDS: [AtomicI32; MAX_VCPUS] = [const { AtomicI32::new(0) }; MAX_VCPUS];
+static ST_PTRS: [AtomicUsize; MAX_VCPUS] = [const { AtomicUsize::new(0) }; MAX_VCPUS];
+
+static ST_ACTIVE_VCPUS: AtomicUsize = AtomicUsize::new(0);
+static ST_PAGES_PER_WORKER: AtomicUsize = AtomicUsize::new(0);
+static ST_SEQ: AtomicI32 = AtomicI32::new(0);
+static ST_MODE: AtomicU32 = AtomicU32::new(0);
+static ST_EPOCH: AtomicU64 = AtomicU64::new(0);
+static ST_ARRIVED: AtomicUsize = AtomicUsize::new(0);
+static ST_DONE: AtomicI32 = AtomicI32::new(0);
+static ST_ERR: AtomicU64 = AtomicU64::new(0);
+static ST_DIGEST: AtomicU64 = AtomicU64::new(0);
+static ST_CPUS: AtomicU32 = AtomicU32::new(0);
+
+#[inline(always)]
+fn page_stamp(epoch: u64, global_page: usize) -> u64 {
+    mix64((epoch << 32) | (global_page as u64) ^ 0x5afe_c0de_2026_0005)
+}
+
+extern "C" fn st_worker_entry(tid: usize) -> ! {
+    let mut seen_seq = 0i32;
+    loop {
+        loop {
+            let cur = ST_SEQ.load(Ordering::Acquire);
+            if cur != seen_seq {
+                seen_seq = cur;
+                break;
+            }
+            futex_wait(&ST_SEQ, seen_seq);
+        }
+
+        let vcpus = ST_ACTIVE_VCPUS.load(Ordering::Acquire);
+        let pages = ST_PAGES_PER_WORKER.load(Ordering::Acquire);
+        let mode = ST_MODE.load(Ordering::Acquire);
+        let epoch = ST_EPOCH.load(Ordering::Acquire);
+
+        if mode == STATEFUL_CMD_EXIT {
+            let ptr = ST_PTRS[tid].swap(0, Ordering::AcqRel) as *mut u8;
+            if !ptr.is_null() {
+                let _ = munmap_anon(ptr, pages * PAGE_SIZE);
+            }
+            exit_thread(0);
+        }
+
+        // Rendezvous across the `vcpus` dedicated worker threads (`1` per vCPU).
+        ST_ARRIVED.fetch_add(1, Ordering::AcqRel);
+        let mut spins = 0u32;
+        while ST_ARRIVED.load(Ordering::Acquire) < vcpus {
+            spin_loop();
+            spins += 1;
+            if spins > 2_000_000 {
+                yield_now();
+                spins = 0;
+            }
+        }
+
+        ST_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+
+        if mode == STATEFUL_CMD_INIT {
+            match mmap_anon(pages * PAGE_SIZE) {
+                Ok(ptr) => {
+                    let mut p = 0usize;
+                    let mut acc = 0u64;
+                    while p < pages {
+                        let gp = tid * pages + p;
+                        let tag = page_stamp(0, gp);
+                        unsafe {
+                            let head = ptr.add(p * PAGE_SIZE).cast::<u64>();
+                            let tail = ptr.add((p + 1) * PAGE_SIZE - 8).cast::<u64>();
+                            write_volatile(head, tag);
+                            write_volatile(tail, tag.rotate_left(19));
+                        }
+                        acc ^= tag;
+                        p += 1;
+                    }
+                    ST_PTRS[tid].store(ptr as usize, Ordering::Release);
+                    ST_DIGEST.fetch_xor(acc, Ordering::AcqRel);
+                }
+                Err(e) => {
+                    ST_ERR.store(0x1000 | (e as u64), Ordering::Release);
+                }
+            }
+        } else if mode == STATEFUL_CMD_EPOCH {
+            let ptr = ST_PTRS[tid].load(Ordering::Acquire) as *mut u8;
+            if ptr.is_null() {
+                ST_ERR.store(0x2000 | (tid as u64), Ordering::Release);
+            } else {
+                let prev_epoch = epoch - 1;
+                let mut p = 0usize;
+                let mut acc = 0u64;
+                while p < pages {
+                    let gp = tid * pages + p;
+                    let want = page_stamp(prev_epoch, gp);
+                    let (got_h, got_t) = unsafe {
+                        let head = ptr.add(p * PAGE_SIZE).cast::<u64>();
+                        let tail = ptr.add((p + 1) * PAGE_SIZE - 8).cast::<u64>();
+                        (read_volatile(head), read_volatile(tail))
+                    };
+                    if got_h != want || got_t != want.rotate_left(19) {
+                        ST_ERR.store(0x2100 | (gp as u64), Ordering::Release);
+                        break;
+                    }
+                    if ((p as u64 + epoch) & 3) == 0 {
+                        if madvise_dontneed(unsafe { ptr.add(p * PAGE_SIZE) }, PAGE_SIZE).is_err() {
+                            ST_ERR.store(0x2200 | (gp as u64), Ordering::Release);
+                            break;
+                        }
+                        let zero_check =
+                            unsafe { read_volatile(ptr.add(p * PAGE_SIZE).cast::<u64>()) };
+                        if zero_check != 0 {
+                            ST_ERR.store(0x2300 | (gp as u64), Ordering::Release);
+                            break;
+                        }
+                    }
+                    let next_tag = page_stamp(epoch, gp);
+                    unsafe {
+                        let head = ptr.add(p * PAGE_SIZE).cast::<u64>();
+                        let tail = ptr.add((p + 1) * PAGE_SIZE - 8).cast::<u64>();
+                        write_volatile(head, next_tag);
+                        write_volatile(tail, next_tag.rotate_left(19));
+                    }
+                    acc ^= next_tag;
+                    p += 1;
+                }
+                ST_DIGEST.fetch_xor(acc, Ordering::AcqRel);
+            }
+        }
+
+        let done = ST_DONE.fetch_add(1, Ordering::AcqRel) + 1;
+        if done as usize == vcpus {
+            futex_wake(&ST_DONE, 1);
+        }
+    }
+}
+
+fn st_dispatch(mode: u32, epoch: u64, vcpus: usize) -> Result<(u64, u32), u64> {
+    ST_MODE.store(mode, Ordering::Release);
+    ST_EPOCH.store(epoch, Ordering::Release);
+    ST_ARRIVED.store(0, Ordering::Release);
+    ST_DONE.store(0, Ordering::Release);
+    ST_ERR.store(0, Ordering::Release);
+    ST_DIGEST.store(0, Ordering::Release);
+    ST_CPUS.store(0, Ordering::Release);
+
+    ST_SEQ.fetch_add(1, Ordering::AcqRel);
+    futex_wake(&ST_SEQ, i32::MAX);
+
+    loop {
+        let done = ST_DONE.load(Ordering::Acquire);
+        if done as usize >= vcpus {
+            break;
+        }
+        futex_wait(&ST_DONE, done);
+    }
+
+    let err = ST_ERR.load(Ordering::Acquire);
+    if err != 0 {
+        Err(err)
+    } else {
+        Ok((
+            ST_DIGEST.load(Ordering::Acquire),
+            ST_CPUS.load(Ordering::Acquire),
+        ))
+    }
+}
+
+fn st_shutdown_inner() {
+    let vcpus = ST_ACTIVE_VCPUS.load(Ordering::Acquire);
+    if vcpus == 0 {
+        return;
+    }
+    ST_MODE.store(STATEFUL_CMD_EXIT, Ordering::Release);
+    ST_SEQ.fetch_add(1, Ordering::AcqRel);
+    futex_wake(&ST_SEQ, i32::MAX);
+    let mut w = 0usize;
+    while w < vcpus {
+        join_thread(&ST_CTIDS[w]);
+        w += 1;
+    }
+    ST_ACTIVE_VCPUS.store(0, Ordering::Release);
+}
+
+/// Self-contained stateful working-set mutation + join (`CLONE_CHILD_CLEARTID`).
+pub fn run_stateful_step(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
+    let (a0, rest) = split_ws(args);
+    let (a1, a2) = split_ws(rest);
+    let Some(vcpus_u64) = parse_u64(a0) else {
+        return (60, 0);
+    };
+    let total_pages = parse_u64(a1).unwrap_or(512) as usize;
+    let epochs = parse_u64(a2).unwrap_or(4);
+    let vcpus = vcpus_u64 as usize;
+    if !(1..=MAX_VCPUS).contains(&vcpus)
+        || total_pages == 0
+        || !total_pages.is_multiple_of(vcpus)
+        || epochs == 0
+    {
+        return (61, 0);
+    }
+
+    st_shutdown_inner();
+    ST_ACTIVE_VCPUS.store(vcpus, Ordering::Release);
+    ST_PAGES_PER_WORKER.store(total_pages / vcpus, Ordering::Release);
+
+    let t0_ns = clock_monotonic_ns();
+    let t0_cyc = rdtsc_ordered();
+
+    let mut w = 0usize;
+    while w < vcpus {
+        if !spawn_thread(
+            &ST_STACKS[w],
+            &ST_PTIDS[w],
+            &ST_CTIDS[w],
+            st_worker_entry,
+            w,
+        ) {
+            ST_ACTIVE_VCPUS.store(w, Ordering::Release);
+            st_shutdown_inner();
+            return (62, 0);
+        }
+        w += 1;
+    }
+
+    let Ok((mut digest, mut cpus)) = st_dispatch(STATEFUL_CMD_INIT, 0, vcpus) else {
+        st_shutdown_inner();
+        return (63, 0);
+    };
+    let mut e = 1u64;
+    while e <= epochs {
+        match st_dispatch(STATEFUL_CMD_EPOCH, e, vcpus) {
+            Ok((d, c)) => {
+                digest = d;
+                cpus |= c;
+            }
+            Err(_) => {
+                st_shutdown_inner();
+                return (64, 0);
+            }
+        }
+        e += 1;
+    }
+
+    st_shutdown_inner();
+    let dt_cyc = rdtsc_ordered().saturating_sub(t0_cyc);
+    let dt_ns = clock_monotonic_ns().saturating_sub(t0_ns);
+
+    format_ok_line(
+        result_buf,
+        b"stateful_step",
+        vcpus,
+        dt_ns,
+        dt_cyc,
+        epochs * (total_pages as u64),
+        epochs * ((total_pages * PAGE_SIZE) as u64),
+        0,
+        digest,
+        cpus,
+        None,
+    )
+}
+
+/// Initialize persistent worker pool + multi-MiB working set for live `PausedMachine` moves.
+pub fn run_move_init(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
+    let (a0, a1) = split_ws(args);
+    let Some(vcpus_u64) = parse_u64(a0) else {
+        return (70, 0);
+    };
+    let total_pages = parse_u64(a1).unwrap_or(512) as usize;
+    let vcpus = vcpus_u64 as usize;
+    if !(2..=MAX_VCPUS).contains(&vcpus) || total_pages == 0 || !total_pages.is_multiple_of(vcpus) {
+        return (71, 0);
+    }
+
+    st_shutdown_inner();
+    ST_ACTIVE_VCPUS.store(vcpus, Ordering::Release);
+    ST_PAGES_PER_WORKER.store(total_pages / vcpus, Ordering::Release);
+
+    let t0_ns = clock_monotonic_ns();
+    let t0_cyc = rdtsc_ordered();
+
+    let mut w = 0usize;
+    while w < vcpus {
+        if !spawn_thread(
+            &ST_STACKS[w],
+            &ST_PTIDS[w],
+            &ST_CTIDS[w],
+            st_worker_entry,
+            w,
+        ) {
+            ST_ACTIVE_VCPUS.store(w, Ordering::Release);
+            st_shutdown_inner();
+            return (72, 0);
+        }
+        w += 1;
+    }
+
+    let Ok((digest, cpus)) = st_dispatch(STATEFUL_CMD_INIT, 0, vcpus) else {
+        st_shutdown_inner();
+        return (73, 0);
+    };
+
+    let dt_cyc = rdtsc_ordered().saturating_sub(t0_cyc);
+    let dt_ns = clock_monotonic_ns().saturating_sub(t0_ns);
+    format_ok_line(
+        result_buf,
+        b"move_init",
+        vcpus,
+        dt_ns,
+        dt_cyc,
+        total_pages as u64,
+        (total_pages * PAGE_SIZE) as u64,
+        0,
+        digest,
+        cpus,
+        None,
+    )
+}
+
+/// Execute `moves` live-move epochs, yielding cleanly at a quiescent timer boundary
+/// between epochs so the host executes `move_kvm_smp` / `pause_kvm_smp` + `resume`/`restore`.
+pub fn run_move_epochs(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
+    let (a0, _) = split_ws(args);
+    let Some(moves) = parse_u64(a0) else {
+        return (74, 0);
+    };
+    let vcpus = ST_ACTIVE_VCPUS.load(Ordering::Acquire);
+    let pages_per_worker = ST_PAGES_PER_WORKER.load(Ordering::Acquire);
+    if vcpus < 2 || moves == 0 {
+        return (75, 0);
+    }
+
+    let t0_ns = clock_monotonic_ns();
+    let t0_cyc = rdtsc_ordered();
+
+    let mut cumulative_cpus = 0u32;
+    let mut last_digest = 0u64;
+    let mut epoch = 1u64;
+    while epoch <= moves + 1 {
+        match st_dispatch(STATEFUL_CMD_EPOCH, epoch, vcpus) {
+            Ok((d, c)) => {
+                last_digest = d;
+                cumulative_cpus |= c;
+            }
+            Err(_) => return (76, 0),
+        }
+        if epoch <= moves {
+            // Park all guest threads cleanly on a 300 us timer boundary so the
+            // host performs a 1-to-1 stopped-machine move between epochs.
+            nanosleep_ns(300_000);
+        }
+        epoch += 1;
+    }
+
+    // Re-baseline stamps to epoch 0 so subsequent move_epochs invocations can run cleanly.
+    let mut w = 0usize;
+    while w < vcpus {
+        let ptr = ST_PTRS[w].load(Ordering::Acquire) as *mut u8;
+        let mut p = 0usize;
+        while p < pages_per_worker {
+            let gp = w * pages_per_worker + p;
+            let tag = page_stamp(0, gp);
+            unsafe {
+                write_volatile(ptr.add(p * PAGE_SIZE).cast::<u64>(), tag);
+                write_volatile(
+                    ptr.add((p + 1) * PAGE_SIZE - 8).cast::<u64>(),
+                    tag.rotate_left(19),
+                );
+            }
+            p += 1;
+        }
+        w += 1;
+    }
+
+    let dt_cyc = rdtsc_ordered().saturating_sub(t0_cyc);
+    let dt_ns = clock_monotonic_ns().saturating_sub(t0_ns);
+    let total_pages = (vcpus * pages_per_worker) as u64;
+
+    format_ok_line(
+        result_buf,
+        b"move_epochs",
+        vcpus,
+        dt_ns,
+        dt_cyc,
+        moves,
+        moves * total_pages * (PAGE_SIZE as u64),
+        0,
+        last_digest,
+        cumulative_cpus,
+        None,
+    )
+}
+
+pub fn run_move_shutdown(result_buf: &mut [u8]) -> (i32, usize) {
+    let vcpus = ST_ACTIVE_VCPUS.load(Ordering::Acquire).max(1);
+    st_shutdown_inner();
+    format_ok_line(
+        result_buf,
+        b"move_shutdown",
+        vcpus,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        1,
+        None,
+    )
+}
+
+pub fn run_idle_noop(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
+    let (a0, _) = split_ws(args);
+    let vcpus = parse_u64(a0).unwrap_or(1) as usize;
+    let cpu_mask = 1u32 << current_cpu(vcpus);
+    format_ok_line(
+        result_buf,
+        b"idle_noop",
+        vcpus,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0x600d_5afe_cafe_0001,
+        cpu_mask,
+        None,
+    )
+}
