@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.99.1}"
+TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.100.1}"
 
 mkdir -p "${ROOT}/guest/bin"
 cd "${ROOT}"

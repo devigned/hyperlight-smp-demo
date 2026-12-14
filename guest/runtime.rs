@@ -966,8 +966,17 @@ pub fn fc_extract(fc: &[u8], index: usize) -> Option<&[u8]> {
         found = Some(name);
     }
     let kind = r.take(1)?;
-    if kind[0] != 0 || r.uint(32) > 10 {
+    if kind[0] != 0 {
         return None;
+    }
+    let ret_count = r.uint(32);
+    if r.failed || ret_count > 32 {
+        return None;
+    }
+    for _ in 0..ret_count {
+        if r.uint(32) > 10 || r.failed {
+            return None;
+        }
     }
     let count = usize::try_from(r.uint(64)).ok()?;
     if r.failed || count > fc.len().saturating_sub(r.pos) {
@@ -1000,7 +1009,7 @@ pub fn fc_extract(fc: &[u8], index: usize) -> Option<&[u8]> {
                     return None;
                 }
             }
-            9 => {
+            8 => {
                 let bytes = usize::try_from(r.uint(64)).ok()?;
                 let flag = r.take(1)?;
                 if flag[0] > 1 || bytes > fc.len().saturating_sub(external) {
