@@ -118,6 +118,14 @@ Compare a candidate run against a saved baseline:
   --markdown artifacts/comparison.md
 ```
 
+## Measured Results
+
+Full `1, 2, 4, 8`-vCPU Linux KVM measurements comparing the stopped-machine
+baseline against the optimized stack (persistent `ApPool`, dormant-AP epoch
+elision, non-kicking host scratch windows, cooperative idle-AP work stealing,
+and `SealedKvmSmpInitrd`) are recorded in
+[`benchmarks/kvm-smp-report.md`](benchmarks/kvm-smp-report.md).
+
 ## Dependencies
 
 Pinned upstream revisions:
