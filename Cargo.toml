@@ -15,7 +15,7 @@ kvm-smp = ["smp", "hyperlight-unikraft/smp-embedded-guest"]
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
-hyperlight-unikraft = { git = "https://github.com/devigned/hyperlight-unikraft.git", rev = "7efc5d18b1688f52ab37f27dcb141179314d73e4", default-features = false }
+hyperlight-unikraft = { git = "https://github.com/devigned/hyperlight-unikraft.git", rev = "77671501381f7f93602a779cbae3e1ca0ed7bdf1", default-features = false }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
