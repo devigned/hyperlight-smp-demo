@@ -122,13 +122,14 @@ Compare a candidate run against a saved baseline:
 
 Full `1, 2, 4, 8`-vCPU Linux KVM measurements comparing the stopped-machine
 baseline against the optimized stack (persistent `ApPool`, dormant-AP epoch
-elision, non-kicking host scratch windows, cooperative idle-AP work stealing,
-and `SealedKvmSmpInitrd`) are recorded in
-[`benchmarks/kvm-smp-report.md`](benchmarks/kvm-smp-report.md).
+elision, non-kicking host scratch windows with inline `hostfs` servicing,
+cooperative idle-AP work stealing, batched page-table shootdowns with empty
+run-queue `:immediate:` exit-yield elision, and `SealedKvmSmpInitrd`) are
+recorded in [`benchmarks/kvm-smp-report.md`](benchmarks/kvm-smp-report.md).
 
 ## Dependencies
 
 Pinned upstream revisions:
-- `devigned/hyperlight-unikraft` (`7efc5d18b1688f52ab37f27dcb141179314d73e4`)
+- `devigned/hyperlight-unikraft` (`77671501381f7f93602a779cbae3e1ca0ed7bdf1`)
 - `devigned/hyperlight` (`b15a78f6402b662a6b854b10e568b523139c5a74`)
-- `devigned/unikraft` (`2fdf738f468bcbf040f2393d17e82169dfdebef3`)
+- `devigned/unikraft` (`67bb49bc6254935e971a1c6aa6644a3450ee425c`)
