@@ -52,7 +52,7 @@ Every multi-vCPU cell verifies:
 | `pipeline` | `proc_pipeline` | Concurrent 3-stage `emit \| transform \| verify` Unix pipelines (`vfork` + `execve` + `pipe2`) streaming `32 KiB` per pipeline across `vcpus`. |
 | `hostio` | `host_io` | Concurrent per-vCPU `hostfs` `openat`/`fstat`/`pread64` (`16 KiB` chunks) across all APs paired with concurrent BSP `HLCALL_IOC_HOSTCALL` (`kv.hash`) host callbacks. |
 | `net` | `host_net` | Concurrent AP `1,024`-byte UDP loopback datagram echo round-trips through `hostnet` (`NetworkPolicy::AllowAll`). |
-| `move` | `move_init` + `move_epochs` | Sub-25 ms 1-to-1 `PausedMachine` live moves (`move_kvm_smp`, `pause_kvm_smp` + `resume_paused_kvm_smp`, `pause_kvm_smp` + `restore_paused_kvm_smp`) while mutating and verifying a live `2 MiB` multi-thread `mmap` + `MADV_DONTNEED` working set. |
+| `move` | `move_init` + `move_epochs` | Low-latency (`~25 ms`) 1-to-1 `PausedMachine` live moves (`move_kvm_smp`, `pause_kvm_smp` + `resume_paused_kvm_smp`, `pause_kvm_smp` + `restore_paused_kvm_smp`) while mutating and verifying a live `2 MiB` multi-thread `mmap` + `MADV_DONTNEED` working set. |
 | `idle-step` | `idle_noop` | Minimal `/dev/hlcall` round-trip latency and baseline VM exits per quiescent boundary step. |
 | `python-boot` | CPython 3.12 initrd | Cold CPIO boot, 4-thread Python execution, live `PausedMachine` move preserving interpreter heap state, and sparse payload ratio vs `256 MiB` scratch RAM. |
 
@@ -91,14 +91,14 @@ Rebuild the static-PIE guest ELF (`guest/bin/smp_showcase_guest`):
 Run offline unit and CLI tests (macOS or Linux, no `/dev/kvm` required):
 
 ```sh
-cargo +1.99.1 test
+cargo test
 ```
 
 Build and run the full KVM SMP suite on Linux x86-64 (`enable_apicv=N`):
 
 ```sh
 HLUK_SMP_CPL0_ELF=/path/to/elfloader_hyperlight-x86_64 \
-  cargo +1.99.1 build --release --features kvm-smp
+  cargo build --release --features kvm-smp
 
 ./target/release/hyperlight-smp-demo \
   --suite all \
@@ -129,6 +129,6 @@ and `SealedKvmSmpInitrd`) are recorded in
 ## Dependencies
 
 Pinned upstream revisions:
-- `devigned/hyperlight-unikraft` (`767c8f0c1f7b9ed456893bf146c42618927d75b4`)
-- `devigned/hyperlight` (`56fa34922d89083aec731500c31769f0723f644a`)
-- `devigned/unikraft` (`9700696f38adbba8339cbc665fef88f072393f0f`)
+- `devigned/hyperlight-unikraft` (`7efc5d18b1688f52ab37f27dcb141179314d73e4`)
+- `devigned/hyperlight` (`b15a78f6402b662a6b854b10e568b523139c5a74`)
+- `devigned/unikraft` (`2fdf738f468bcbf040f2393d17e82169dfdebef3`)
