@@ -302,14 +302,14 @@ extern "C" fn sk_task_entry(task_idx: usize) -> ! {
         (group_base + 3 * unit, 16 * unit)
     };
 
-    let cpu = current_cpu(vcpus) as usize;
-    SK_CPUS.fetch_or(1u32 << cpu, Ordering::AcqRel);
-    SK_CPU_TILES[cpu].fetch_add(count as u64, Ordering::AcqRel);
-
     let mut local_digest = 0u64;
     let mut local_ops = 0u64;
     let mut t = 0usize;
     while t < count {
+        let cur = current_cpu(vcpus) as usize;
+        SK_CPUS.fetch_or(1u32 << cur, Ordering::Relaxed);
+        SK_CPU_TILES[cur].fetch_add(1, Ordering::Relaxed);
+
         let (d, ops) = render_mandelbrot_tile((start_tile + t) as u64, None);
         local_digest ^= d;
         local_ops += ops;

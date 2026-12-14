@@ -232,6 +232,39 @@ pub fn parse_cpu_list(spec: &str) -> Result<Vec<u32>> {
     Ok(out)
 }
 
+#[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+type PresealedSmpInitrd = hyperlight_unikraft::SealedKvmSmpInitrd;
+
+#[cfg(not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")))]
+#[derive(Clone, Copy)]
+struct PresealedSmpInitrd;
+
+fn seal_smp_initrd_bytes(bytes: &[u8]) -> Result<PresealedSmpInitrd> {
+    #[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+    {
+        hyperlight_unikraft::SealedKvmSmpInitrd::new(bytes)
+            .context("pre-seal showcase SMP initrd into memfd")
+    }
+    #[cfg(not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")))]
+    {
+        let _ = bytes;
+        Ok(PresealedSmpInitrd)
+    }
+}
+
+fn seal_smp_initrd_file(path: &Path) -> Result<PresealedSmpInitrd> {
+    #[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+    {
+        hyperlight_unikraft::SealedKvmSmpInitrd::from_file(path)
+            .with_context(|| format!("pre-seal SMP initrd file {}", path.display()))
+    }
+    #[cfg(not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")))]
+    {
+        let _ = path;
+        Ok(PresealedSmpInitrd)
+    }
+}
+
 /// Execute the requested benchmark suites and return the structured `SuiteReport`.
 pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
     if cfg.iterations == 0 || cfg.move_iterations == 0 {
@@ -242,6 +275,7 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
     let initrd_bytes = pack_showcase_initrd(EMBEDDED_SHOWCASE_GUEST_ELF)?;
     let initrd_path = workdir.path().join("smp_showcase.cpio");
     std::fs::write(&initrd_path, &initrd_bytes).context("write showcase initrd")?;
+    let sealed_showcase = seal_smp_initrd_bytes(&initrd_bytes)?;
 
     let hostio_dir = workdir.path().join("hostio");
     seed_hostio_directory(&hostio_dir)?;
@@ -266,6 +300,7 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
             run_standard_suite(
                 cfg,
                 &initrd_path,
+                &sealed_showcase,
                 "compute",
                 "compute_balanced",
                 |vcpus| format!("{vcpus} 64"),
@@ -283,6 +318,7 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
             run_standard_suite(
                 cfg,
                 &initrd_path,
+                &sealed_showcase,
                 "skew",
                 "compute_skewed",
                 |vcpus| format!("{vcpus} 8"),
@@ -300,6 +336,7 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
             run_standard_suite(
                 cfg,
                 &initrd_path,
+                &sealed_showcase,
                 "pipeline",
                 "proc_pipeline",
                 |vcpus| format!("{vcpus} 16"),
@@ -317,6 +354,7 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
             run_standard_suite(
                 cfg,
                 &initrd_path,
+                &sealed_showcase,
                 "hostio",
                 "host_io",
                 |vcpus| format!("{vcpus} 64"),
@@ -336,6 +374,7 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
             run_standard_suite(
                 cfg,
                 &initrd_path,
+                &sealed_showcase,
                 "net",
                 "host_net",
                 move |vcpus| format!("{vcpus} {port} 64"),
@@ -353,6 +392,7 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
             run_standard_suite(
                 cfg,
                 &initrd_path,
+                &sealed_showcase,
                 "idle-step",
                 "idle_noop",
                 |vcpus| format!("{vcpus}"),
@@ -366,7 +406,7 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
     }
 
     if run_move {
-        cells.extend(run_move_suite(cfg, &initrd_path).await?);
+        cells.extend(run_move_suite(cfg, &initrd_path, &sealed_showcase).await?);
     }
 
     if run_py {
@@ -400,6 +440,7 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
 async fn run_standard_suite(
     cfg: &RunConfig,
     initrd_path: &Path,
+    sealed_smp: &PresealedSmpInitrd,
     suite_name: &str,
     guest_verb: &str,
     make_input: impl Fn(u32) -> String,
@@ -417,6 +458,7 @@ async fn run_standard_suite(
         let mut sb = make_showcase_builder(
             cfg,
             initrd_path,
+            sealed_smp,
             vcpus,
             cfg.scratch_mb,
             Some(GUEST_DRIVER_ABS_PATH),
@@ -534,7 +576,11 @@ async fn run_standard_suite(
     Ok(cells)
 }
 
-async fn run_move_suite(cfg: &RunConfig, initrd_path: &Path) -> Result<Vec<BenchmarkCell>> {
+async fn run_move_suite(
+    cfg: &RunConfig,
+    initrd_path: &Path,
+    sealed_smp: &PresealedSmpInitrd,
+) -> Result<Vec<BenchmarkCell>> {
     let smp_cpus: Vec<u32> = cfg.cpus.iter().copied().filter(|&n| n >= 2).collect();
     let mut cells = Vec::with_capacity(smp_cpus.len());
 
@@ -544,6 +590,7 @@ async fn run_move_suite(cfg: &RunConfig, initrd_path: &Path) -> Result<Vec<Bench
             make_showcase_builder(
                 cfg,
                 initrd_path,
+                sealed_smp,
                 vcpus,
                 move_scratch_mb,
                 Some(GUEST_DRIVER_ABS_PATH),
@@ -754,6 +801,13 @@ async fn run_python_boot_suite(cfg: &RunConfig, py_cpio: &Path) -> Result<Vec<Be
         bail!("--python-cpio file does not exist: {}", py_cpio.display());
     }
     let boot_iters = cfg.iterations.clamp(1, 5);
+    let py_entry = hyperlight_unikraft::driver_entry(py_cpio).with_context(|| {
+        format!(
+            "detect Hyperlight driver entrypoint in --python-cpio {}",
+            py_cpio.display()
+        )
+    })?;
+    let sealed_py = seal_smp_initrd_file(py_cpio)?;
     let mut cells = Vec::with_capacity(cfg.cpus.len());
 
     for &vcpus in &cfg.cpus {
@@ -761,9 +815,10 @@ async fn run_python_boot_suite(cfg: &RunConfig, py_cpio: &Path) -> Result<Vec<Be
             make_showcase_builder(
                 cfg,
                 py_cpio,
+                &sealed_py,
                 vcpus,
                 DEFAULT_PYTHON_SCRATCH_MB,
-                None,
+                Some(py_entry.as_str()),
                 None,
                 false,
                 None,
@@ -902,6 +957,7 @@ async fn run_python_boot_suite(cfg: &RunConfig, py_cpio: &Path) -> Result<Vec<Be
 fn make_showcase_builder(
     cfg: &RunConfig,
     initrd_path: &Path,
+    sealed_smp: &PresealedSmpInitrd,
     vcpus: u32,
     scratch_mb: usize,
     explicit_entry: Option<&str>,
@@ -914,13 +970,8 @@ fn make_showcase_builder(
             Some(k) => SandboxBuilder::from_kernel(k).initrd(initrd_path),
             None => SandboxBuilder::from_initrd(initrd_path),
         }
-    } else if let Some(k) = &cfg.cpl0_kernel {
-        SandboxBuilder::from_kernel(k)
-            .smp_cpl0_syscalls(true)
-            .initrd(initrd_path)
-            .vcpus(vcpus)
     } else {
-        smp_embedded_builder(initrd_path, vcpus)?
+        make_smp_builder(cfg.cpl0_kernel.as_deref(), initrd_path, sealed_smp, vcpus)?
     };
 
     builder = builder.scratch_mb(scratch_mb).echo_output(false);
@@ -960,15 +1011,59 @@ fn capture_smp_port_stats(_sb: &AppSandbox) -> Option<SmpPortStats> {
     None
 }
 
+#[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+fn make_smp_builder(
+    cpl0_kernel: Option<&Path>,
+    _initrd_path: &Path,
+    sealed_smp: &PresealedSmpInitrd,
+    vcpus: u32,
+) -> Result<SandboxBuilder> {
+    if let Some(k) = cpl0_kernel {
+        Ok(SandboxBuilder::from_kernel(k)
+            .smp_cpl0_syscalls(true)
+            .sealed_smp_initrd(sealed_smp.clone())
+            .vcpus(vcpus))
+    } else {
+        smp_embedded_builder(sealed_smp.clone(), vcpus)
+    }
+}
+
+#[cfg(not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")))]
+fn make_smp_builder(
+    cpl0_kernel: Option<&Path>,
+    initrd_path: &Path,
+    _sealed_smp: &PresealedSmpInitrd,
+    vcpus: u32,
+) -> Result<SandboxBuilder> {
+    if let Some(k) = cpl0_kernel {
+        Ok(SandboxBuilder::from_kernel(k)
+            .smp_cpl0_syscalls(true)
+            .initrd(initrd_path)
+            .vcpus(vcpus))
+    } else {
+        smp_embedded_builder(vcpus)
+    }
+}
+
 #[cfg(all(feature = "kvm-smp", target_os = "linux", target_arch = "x86_64"))]
-fn smp_embedded_builder(initrd_path: &Path, vcpus: u32) -> Result<SandboxBuilder> {
+fn smp_embedded_builder(sealed_smp: PresealedSmpInitrd, vcpus: u32) -> Result<SandboxBuilder> {
     Ok(SandboxBuilder::from_embedded_smp_cpl0()
-        .initrd(initrd_path)
+        .sealed_smp_initrd(sealed_smp)
         .vcpus(vcpus))
 }
 
-#[cfg(not(all(feature = "kvm-smp", target_os = "linux", target_arch = "x86_64")))]
-fn smp_embedded_builder(_initrd_path: &Path, vcpus: u32) -> Result<SandboxBuilder> {
+#[cfg(all(
+    feature = "smp",
+    not(feature = "kvm-smp"),
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+fn smp_embedded_builder(_sealed_smp: PresealedSmpInitrd, vcpus: u32) -> Result<SandboxBuilder> {
+    bail!("{vcpus}-vCPU KVM execution without `--cpl0-kernel <elf>` requires `--features kvm-smp`")
+}
+
+#[cfg(not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")))]
+fn smp_embedded_builder(vcpus: u32) -> Result<SandboxBuilder> {
     bail!(
         "{vcpus}-vCPU KVM execution requires Linux x86-64 compiled with `--features kvm-smp` \
          (or pass `--cpl0-kernel <elf>` on a `--features smp` Linux x86-64 build)"
