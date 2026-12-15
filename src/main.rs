@@ -12,7 +12,7 @@ use hyperlight_smp_demo::runner::{RunConfig, SuiteSelector, parse_cpu_list, run_
 #[command(
     name = "hyperlight-smp-demo",
     version,
-    about = "Linux KVM multi-vCPU showcase and benchmark suite for Hyperlight + Unikraft"
+    about = "Linux KVM and macOS Hypervisor.framework multi-vCPU showcase and benchmark suite for Hyperlight + Unikraft"
 )]
 struct Cli {
     /// Benchmark suite(s), comma-separated: all|compute|skew|pipeline|hostio|net|move|idle-step|python-boot
@@ -39,7 +39,7 @@ struct Cli {
     #[arg(long, default_value_t = 32)]
     move_scratch_mb: usize,
 
-    /// Optional explicit CPL0 SMP Unikraft elfloader ELF for 2..=8 vCPUs
+    /// Optional explicit SMP Unikraft elfloader ELF for 2..=8 vCPUs
     #[arg(long, env = "HLUK_SMP_SYSCALL_KERNEL")]
     cpl0_kernel: Option<PathBuf>,
 

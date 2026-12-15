@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Benchmark suite execution engine driving `hyperlight_unikraft` sandboxes across
-//! `1, 2, 4, 8` vCPUs and recording wall-clock, `getrusage`, host-step, KVM hardware-exit,
-//! and `PausedMachine` lifecycle telemetry.
+//! `1, 2, 4, 8` vCPUs on Linux x86-64 KVM and macOS Apple Silicon `Hypervisor.framework`,
+//! recording wall-clock, `getrusage`, host-step, hardware/per-port exit, and
+//! `PausedMachine` lifecycle telemetry.
 
 use std::collections::BTreeMap;
 use std::net::UdpSocket;
@@ -23,7 +24,8 @@ use crate::telemetry::{
     ProcessCpuSample, SmpPortStats,
 };
 
-/// Embedded x86-64 static-PIE guest benchmark binary compiled from `guest/smp_showcase_guest.rs`.
+/// Embedded static-PIE guest benchmark binary (`x86_64` or `aarch64`) compiled
+/// from `guest/smp_showcase_guest.rs`.
 pub static EMBEDDED_SHOWCASE_GUEST_ELF: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/smp_showcase_guest"));
 
@@ -220,7 +222,7 @@ pub fn parse_cpu_list(spec: &str) -> Result<Vec<u32>> {
             .parse()
             .with_context(|| format!("invalid vCPU count {trimmed:?}"))?;
         if n == 0 || n > 8 {
-            bail!("vCPU count {n} is outside supported KVM showcase range 1..=8");
+            bail!("vCPU count {n} is outside supported SMP showcase range 1..=8");
         }
         if !out.contains(&n) {
             out.push(n);
@@ -232,20 +234,43 @@ pub fn parse_cpu_list(spec: &str) -> Result<Vec<u32>> {
     Ok(out)
 }
 
-#[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
-type PresealedSmpInitrd = hyperlight_unikraft::SealedKvmSmpInitrd;
+#[cfg(all(
+    feature = "smp",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+type PresealedSmpInitrd = hyperlight_unikraft::SealedSmpInitrd;
 
-#[cfg(not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    feature = "smp",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+)))]
 #[derive(Clone, Copy)]
 struct PresealedSmpInitrd;
 
 fn seal_smp_initrd_bytes(bytes: &[u8]) -> Result<PresealedSmpInitrd> {
-    #[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
     {
-        hyperlight_unikraft::SealedKvmSmpInitrd::new(bytes)
-            .context("pre-seal showcase SMP initrd into memfd")
+        hyperlight_unikraft::SealedSmpInitrd::new(bytes).context("pre-seal showcase SMP initrd")
     }
-    #[cfg(not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    )))]
     {
         let _ = bytes;
         Ok(PresealedSmpInitrd)
@@ -253,12 +278,24 @@ fn seal_smp_initrd_bytes(bytes: &[u8]) -> Result<PresealedSmpInitrd> {
 }
 
 fn seal_smp_initrd_file(path: &Path) -> Result<PresealedSmpInitrd> {
-    #[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
     {
-        hyperlight_unikraft::SealedKvmSmpInitrd::from_file(path)
+        hyperlight_unikraft::SealedSmpInitrd::from_file(path)
             .with_context(|| format!("pre-seal SMP initrd file {}", path.display()))
     }
-    #[cfg(not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    )))]
     {
         let _ = path;
         Ok(PresealedSmpInitrd)
@@ -290,7 +327,14 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
     let run_pipeline = has_suite(SuiteSelector::Pipeline);
     let run_hostio = has_suite(SuiteSelector::HostIo);
     let run_net = has_suite(SuiteSelector::Net);
-    let run_move = has_suite(SuiteSelector::Move);
+    // 1-to-1 `PausedMachine` live move requires 2 concurrent VMs in one process
+    // (Linux x86-64 KVM); on non-Linux hosts `--suite all` skips `move`, while
+    // explicit `--suite move` surfaces a clear platform error.
+    let run_move = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        has_suite(SuiteSelector::Move)
+    } else {
+        cfg.suites.contains(&SuiteSelector::Move)
+    };
     let run_idle = has_suite(SuiteSelector::IdleStep);
     let run_py = cfg.suites.contains(&SuiteSelector::PythonBoot)
         || (cfg.suites.contains(&SuiteSelector::All) && cfg.python_cpio.is_some());
@@ -581,6 +625,12 @@ async fn run_move_suite(
     initrd_path: &Path,
     sealed_smp: &PresealedSmpInitrd,
 ) -> Result<Vec<BenchmarkCell>> {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        bail!(
+            "1-to-1 PausedMachine live move (`--suite move`) requires Linux x86-64 KVM \
+             (macOS Hypervisor.framework permits one VM per process)"
+        );
+    }
     let smp_cpus: Vec<u32> = cfg.cpus.iter().copied().filter(|&n| n >= 2).collect();
     let mut cells = Vec::with_capacity(smp_cpus.len());
 
@@ -857,7 +907,10 @@ async fn run_python_boot_suite(cfg: &RunConfig, py_cpio: &Path) -> Result<Vec<Be
                 smp_accum.add_assign(smp_st);
                 has_smp_stats = true;
             }
-            if iter + 1 == boot_iters && vcpus >= 2 {
+            if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                && iter + 1 == boot_iters
+                && vcpus >= 2
+            {
                 last_sb = Some(sb);
             } else {
                 drop(sb);
@@ -873,7 +926,8 @@ async fn run_python_boot_suite(cfg: &RunConfig, py_cpio: &Path) -> Result<Vec<Be
         let mut move_ns = Vec::new();
         let mut size_metrics = None;
 
-        if vcpus >= 2
+        if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && vcpus >= 2
             && let Some(mut sb) = last_sb.take()
         {
             let _ = quiesce_external_resources(&mut sb, None).await?;
@@ -1001,17 +1055,35 @@ fn make_showcase_builder(
     Ok(builder)
 }
 
-#[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "smp",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
 fn capture_smp_port_stats(sb: &AppSandbox) -> Option<SmpPortStats> {
-    sb.kvm_smp_exit_stats().ok().map(SmpPortStats::from)
+    sb.smp_exit_stats().ok().map(SmpPortStats::from)
 }
 
-#[cfg(not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    feature = "smp",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+)))]
 fn capture_smp_port_stats(_sb: &AppSandbox) -> Option<SmpPortStats> {
     None
 }
 
-#[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "smp",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
 fn make_smp_builder(
     cpl0_kernel: Option<&Path>,
     _initrd_path: &Path,
@@ -1028,7 +1100,13 @@ fn make_smp_builder(
     }
 }
 
-#[cfg(not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    feature = "smp",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+)))]
 fn make_smp_builder(
     cpl0_kernel: Option<&Path>,
     initrd_path: &Path,
@@ -1045,16 +1123,22 @@ fn make_smp_builder(
     }
 }
 
-#[cfg(all(feature = "kvm-smp", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    any(feature = "kvm-smp", feature = "hvf-smp"),
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
 fn smp_embedded_builder(sealed_smp: PresealedSmpInitrd, vcpus: u32) -> Result<SandboxBuilder> {
-    Ok(SandboxBuilder::from_embedded_smp_cpl0()
+    Ok(SandboxBuilder::from_embedded_smp_elf()
         .sealed_smp_initrd(sealed_smp)
         .vcpus(vcpus))
 }
 
 #[cfg(all(
     feature = "smp",
-    not(feature = "kvm-smp"),
+    not(any(feature = "kvm-smp", feature = "hvf-smp")),
     target_os = "linux",
     target_arch = "x86_64"
 ))]
@@ -1062,11 +1146,27 @@ fn smp_embedded_builder(_sealed_smp: PresealedSmpInitrd, vcpus: u32) -> Result<S
     bail!("{vcpus}-vCPU KVM execution without `--cpl0-kernel <elf>` requires `--features kvm-smp`")
 }
 
-#[cfg(not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")))]
+#[cfg(all(
+    feature = "smp",
+    not(any(feature = "kvm-smp", feature = "hvf-smp")),
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+fn smp_embedded_builder(_sealed_smp: PresealedSmpInitrd, vcpus: u32) -> Result<SandboxBuilder> {
+    bail!("{vcpus}-vCPU HVF execution without `--cpl0-kernel <elf>` requires `--features hvf-smp`")
+}
+
+#[cfg(not(all(
+    feature = "smp",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+)))]
 fn smp_embedded_builder(vcpus: u32) -> Result<SandboxBuilder> {
     bail!(
-        "{vcpus}-vCPU KVM execution requires Linux x86-64 compiled with `--features kvm-smp` \
-         (or pass `--cpl0-kernel <elf>` on a `--features smp` Linux x86-64 build)"
+        "{vcpus}-vCPU SMP execution requires `--features kvm-smp` on Linux x86-64 or \
+         `--features hvf-smp` on macOS Apple Silicon (or `--features smp --cpl0-kernel <elf>`)"
     )
 }
 
@@ -1179,22 +1279,71 @@ impl Drop for UdpEchoPeer {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_sysctl_string(name: &std::ffi::CStr) -> Option<String> {
+    let mut len: libc::size_t = 0;
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len == 0 || len > 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    let rc2 = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc2 != 0 {
+        return None;
+    }
+    buf.truncate(len);
+    if let Some(nul) = buf.iter().position(|&b| b == 0) {
+        buf.truncate(nul);
+    }
+    let s = String::from_utf8(buf).ok()?.trim().to_owned();
+    (!s.is_empty()).then_some(s)
+}
+
 fn detect_host_identity() -> (String, String) {
-    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| std::env::consts::OS.to_owned());
+    #[cfg(target_os = "macos")]
+    {
+        let kernel = macos_sysctl_string(c"kern.osrelease")
+            .map(|r| format!("Darwin {r}"))
+            .unwrap_or_else(|| std::env::consts::OS.to_owned());
+        let cpu = macos_sysctl_string(c"machdep.cpu.brand_string")
+            .unwrap_or_else(|| std::env::consts::ARCH.to_owned());
+        (kernel, cpu)
+    }
 
-    let cpu = std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .and_then(|info| {
-            info.lines()
-                .find(|l| l.starts_with("model name"))
-                .and_then(|l| l.split_once(':'))
-                .map(|(_, v)| v.trim().to_owned())
-        })
-        .unwrap_or_else(|| std::env::consts::ARCH.to_owned());
+    #[cfg(not(target_os = "macos"))]
+    {
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_else(|_| std::env::consts::OS.to_owned());
 
-    (kernel, cpu)
+        let cpu = std::fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|info| {
+                info.lines()
+                    .find(|l| l.starts_with("model name"))
+                    .and_then(|l| l.split_once(':'))
+                    .map(|(_, v)| v.trim().to_owned())
+            })
+            .unwrap_or_else(|| std::env::consts::ARCH.to_owned());
+
+        (kernel, cpu)
+    }
 }
 
 #[cfg(test)]
@@ -1205,6 +1354,15 @@ mod tests {
     #[test]
     fn embedded_guest_elf_packs_into_valid_showcase_initrd() {
         assert!(EMBEDDED_SHOWCASE_GUEST_ELF.starts_with(b"\x7fELF"));
+        let e_machine = u16::from_le_bytes([
+            EMBEDDED_SHOWCASE_GUEST_ELF[18],
+            EMBEDDED_SHOWCASE_GUEST_ELF[19],
+        ]);
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(e_machine, 183, "expected EM_AARCH64 (183) guest ELF");
+        } else {
+            assert_eq!(e_machine, 62, "expected EM_X86_64 (62) guest ELF");
+        }
         let initrd =
             pack_showcase_initrd(EMBEDDED_SHOWCASE_GUEST_ELF).expect("pack embedded guest");
         let entries = scan_newc_entries(&initrd).expect("scan initrd");
@@ -1212,6 +1370,20 @@ mod tests {
             entries
                 .iter()
                 .any(|e| e.name == "usr/local/bin/smp_showcase_guest" && e.data_len > 1024)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_host_identity_queries_darwin_release_and_cpu_brand() {
+        let (kernel, cpu) = detect_host_identity();
+        assert!(
+            kernel.starts_with("Darwin "),
+            "unexpected kernel={kernel:?}"
+        );
+        assert!(
+            !cpu.is_empty() && cpu != "aarch64",
+            "unexpected cpu={cpu:?}"
         );
     }
 

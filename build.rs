@@ -8,7 +8,13 @@ use std::process::Command;
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let src = manifest_dir.join("guest/smp_showcase_guest.rs");
-    let prebuilt = manifest_dir.join("guest/bin/smp_showcase_guest");
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "x86_64".to_owned());
+    let guest_arch = match target_arch.as_str() {
+        "aarch64" => "aarch64",
+        _ => "x86_64",
+    };
+    let musl_target = format!("{guest_arch}-unknown-linux-musl");
+    let prebuilt = manifest_dir.join(format!("guest/bin/smp_showcase_guest-{guest_arch}"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let out_elf = out_dir.join("smp_showcase_guest");
 
@@ -25,19 +31,15 @@ fn main() {
 
     let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let remap_arg = format!("--remap-path-prefix={}=.", manifest_dir.display());
+    let target_arg = format!("--target={musl_target}");
 
     // Compile guest/smp_showcase_guest.rs directly via rust-lld when the
-    // x86_64-unknown-linux-musl target is installed so -D warnings is enforced
-    // on every host OS (macOS and Linux alike) without embedding host paths.
+    // matching `*-unknown-linux-musl` target is installed so -D warnings is
+    // enforced on every host OS (macOS and Linux alike) without host paths.
     let lld_out = Command::new(&rustc)
         .current_dir(&manifest_dir)
-        .args([
-            "--edition=2024",
-            "-O",
-            "-D",
-            "warnings",
-            "--target=x86_64-unknown-linux-musl",
-        ])
+        .args(["--edition=2024", "-O", "-D", "warnings"])
+        .arg(&target_arg)
         .arg(&remap_arg)
         .args([
             "-C",
@@ -73,20 +75,21 @@ fn main() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if !stderr.contains("can't find crate for `core`") {
             panic!(
-                "failed to compile guest/smp_showcase_guest.rs:\n{}",
+                "failed to compile guest/smp_showcase_guest.rs for {musl_target}:\n{}",
                 stderr.trim()
             );
         }
     }
 
     if prebuilt.is_file() {
-        fs::copy(&prebuilt, &out_elf).expect("copy prebuilt guest/bin/smp_showcase_guest");
+        fs::copy(&prebuilt, &out_elf)
+            .unwrap_or_else(|e| panic!("copy {}: {e}", prebuilt.display()));
         return;
     }
 
     panic!(
-        "x86_64-unknown-linux-musl target is not installed and {} is absent; \
-         run `rustup target add x86_64-unknown-linux-musl` or `./scripts/build-guest.sh`",
+        "{musl_target} target is not installed and {} is absent; \
+         run `rustup target add {musl_target}` or `./scripts/build-guest.sh`",
         prebuilt.display()
     );
 }

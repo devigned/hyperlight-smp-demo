@@ -81,7 +81,14 @@ impl SuiteReport {
 /// Render a `SuiteReport` as a concise Unix-style Markdown document.
 pub fn format_markdown_report(report: &SuiteReport) -> String {
     let mut out = String::with_capacity(8192);
-    let _ = writeln!(out, "# Hyperlight KVM SMP Benchmark Report\n");
+    let is_macos = report.host_os == "macos";
+    let any_kvm_exits = report.cells.iter().any(|c| c.kvm_exits.available);
+
+    if is_macos {
+        let _ = writeln!(out, "# Hyperlight macOS HVF SMP Benchmark Report\n");
+    } else {
+        let _ = writeln!(out, "# Hyperlight KVM SMP Benchmark Report\n");
+    }
     let _ = writeln!(
         out,
         "- **Host:** `{}` / `{}` (`{}`)",
@@ -132,47 +139,69 @@ pub fn format_markdown_report(report: &SuiteReport) -> String {
         );
     }
 
-    let _ = writeln!(
-        out,
-        "\n## Host Process CPU vs. KVM Hardware Exits vs. Host Steps\n"
-    );
-    let _ = writeln!(
-        out,
-        "| Suite | vCPUs | User+Sys CPU (ms) | CPU % Wall | Host Steps | Host CBs | KVM Exits | IO Exits | Halt Exits | IRQ Exits | Sig Exits | TLB Flush | PF Fixed |"
-    );
-    let _ = writeln!(
-        out,
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
-    );
-    for c in &report.cells {
-        if c.kvm_exits.available {
+    if any_kvm_exits {
+        let _ = writeln!(
+            out,
+            "\n## Host Process CPU vs. KVM Hardware Exits vs. Host Steps\n"
+        );
+        let _ = writeln!(
+            out,
+            "| Suite | vCPUs | User+Sys CPU (ms) | CPU % Wall | Host Steps | Host CBs | KVM Exits | IO Exits | Halt Exits | IRQ Exits | Sig Exits | TLB Flush | PF Fixed |"
+        );
+        let _ = writeln!(
+            out,
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        );
+        for c in &report.cells {
+            if c.kvm_exits.available {
+                let _ = writeln!(
+                    out,
+                    "| `{}` | {} | {:.2} | {:.1}% | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                    c.suite,
+                    c.vcpus,
+                    c.process_cpu.total_cpu_ms,
+                    c.process_cpu.cpu_pct_of_wall,
+                    c.host_steps.step_turns,
+                    c.host_steps.host_callbacks,
+                    c.kvm_exits.exits,
+                    c.kvm_exits.io_exits,
+                    c.kvm_exits.halt_exits,
+                    c.kvm_exits.irq_exits,
+                    c.kvm_exits.signal_exits,
+                    c.kvm_exits.tlb_flush,
+                    c.kvm_exits.pf_fixed,
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "| `{}` | {} | {:.2} | {:.1}% | {} | {} | n/a | n/a | n/a | n/a | n/a | n/a | n/a |",
+                    c.suite,
+                    c.vcpus,
+                    c.process_cpu.total_cpu_ms,
+                    c.process_cpu.cpu_pct_of_wall,
+                    c.host_steps.step_turns,
+                    c.host_steps.host_callbacks,
+                );
+            }
+        }
+    } else {
+        let _ = writeln!(out, "\n## Host Process CPU & Host Driving Steps\n");
+        let _ = writeln!(
+            out,
+            "| Suite | vCPUs | User+Sys CPU (ms) | CPU % Wall | Host Steps | Host CBs | Max RSS (KiB) |"
+        );
+        let _ = writeln!(out, "|---|---:|---:|---:|---:|---:|---:|");
+        for c in &report.cells {
             let _ = writeln!(
                 out,
-                "| `{}` | {} | {:.2} | {:.1}% | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| `{}` | {} | {:.2} | {:.1}% | {} | {} | {} |",
                 c.suite,
                 c.vcpus,
                 c.process_cpu.total_cpu_ms,
                 c.process_cpu.cpu_pct_of_wall,
                 c.host_steps.step_turns,
                 c.host_steps.host_callbacks,
-                c.kvm_exits.exits,
-                c.kvm_exits.io_exits,
-                c.kvm_exits.halt_exits,
-                c.kvm_exits.irq_exits,
-                c.kvm_exits.signal_exits,
-                c.kvm_exits.tlb_flush,
-                c.kvm_exits.pf_fixed,
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "| `{}` | {} | {:.2} | {:.1}% | {} | {} | n/a | n/a | n/a | n/a | n/a | n/a | n/a |",
-                c.suite,
-                c.vcpus,
-                c.process_cpu.total_cpu_ms,
-                c.process_cpu.cpu_pct_of_wall,
-                c.host_steps.step_turns,
-                c.host_steps.host_callbacks,
+                c.process_cpu.max_rss_kb,
             );
         }
     }
@@ -189,7 +218,7 @@ pub fn format_markdown_report(report: &SuiteReport) -> String {
         );
         let _ = writeln!(
             out,
-            "| vCPUs | Hottest vCPU Work Share | Ideal Balanced Share | Static Speedup vs 1v | Ideal Work-Stealing Ceiling |"
+            "| vCPUs | Hottest vCPU Work Share | Ideal Balanced Share | Speedup vs 1v | Ideal Work-Stealing Ceiling |"
         );
         let _ = writeln!(out, "|---:|---:|---:|---:|---:|");
         for c in skew_cells {
@@ -217,59 +246,80 @@ pub fn format_markdown_report(report: &SuiteReport) -> String {
         .filter(|c| c.lifecycle.is_some())
         .collect();
     if !lifecycle_cells.is_empty() {
-        let _ = writeln!(
-            out,
-            "\n## `PausedMachine` Live Move & Cold-Boot Lifecycle Breakdown\n"
-        );
-        let _ = writeln!(
-            out,
-            "| Suite | vCPUs | Startup (ms) | Capture p50 (ms) | Resume In-Place p50 (ms) | Restore Cold p50 (ms) | Move In-Place p50 / p99 (ms) | Meta (KiB) | Sparse Img (KiB) | Sparse Scratch (KiB) | Total (KiB) | Sparse Ratio |"
-        );
-        let _ = writeln!(
-            out,
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
-        );
-        for c in lifecycle_cells {
-            let lc = c.lifecycle.as_ref().unwrap();
-            let fmt_p50 = |s: &Option<LatencyStats>| {
-                s.as_ref()
-                    .map(|v| format!("{:.3}", v.p50_ms))
-                    .unwrap_or_else(|| "-".to_owned())
-            };
-            let move_pair = lc
-                .move_inplace_ms
-                .as_ref()
-                .map(|v| format!("{:.3} / {:.3}", v.p50_ms, v.p99_ms))
-                .unwrap_or_else(|| "-".to_owned());
-            if let Some(sz) = lc.serialized_sizes {
+        let any_move_lc = lifecycle_cells.iter().any(|c| {
+            c.lifecycle.as_ref().is_some_and(|lc| {
+                lc.capture_ms.is_some()
+                    || lc.move_inplace_ms.is_some()
+                    || lc.serialized_sizes.is_some()
+            })
+        });
+        if any_move_lc {
+            let _ = writeln!(
+                out,
+                "\n## `PausedMachine` Live Move & Cold-Boot Lifecycle Breakdown\n"
+            );
+            let _ = writeln!(
+                out,
+                "| Suite | vCPUs | Startup (ms) | Capture p50 (ms) | Resume In-Place p50 (ms) | Restore Cold p50 (ms) | Move In-Place p50 / p99 (ms) | Meta (KiB) | Sparse Img (KiB) | Sparse Scratch (KiB) | Total (KiB) | Sparse Ratio |"
+            );
+            let _ = writeln!(
+                out,
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+            );
+            for c in lifecycle_cells {
+                let lc = c.lifecycle.as_ref().unwrap();
+                let fmt_p50 = |s: &Option<LatencyStats>| {
+                    s.as_ref()
+                        .map(|v| format!("{:.3}", v.p50_ms))
+                        .unwrap_or_else(|| "-".to_owned())
+                };
+                let move_pair = lc
+                    .move_inplace_ms
+                    .as_ref()
+                    .map(|v| format!("{:.3} / {:.3}", v.p50_ms, v.p99_ms))
+                    .unwrap_or_else(|| "-".to_owned());
+                if let Some(sz) = lc.serialized_sizes {
+                    let _ = writeln!(
+                        out,
+                        "| `{}` | {} | {:.2} | {} | {} | {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.2}x ({:.1}% saved) |",
+                        c.suite,
+                        c.vcpus,
+                        lc.startup_ms,
+                        fmt_p50(&lc.capture_ms),
+                        fmt_p50(&lc.resume_inplace_ms),
+                        fmt_p50(&lc.restore_cold_ms),
+                        move_pair,
+                        (sz.meta_bytes as f64) / 1024.0,
+                        (sz.sparse_image_bytes as f64) / 1024.0,
+                        (sz.sparse_scratch_bytes as f64) / 1024.0,
+                        (sz.total_bytes as f64) / 1024.0,
+                        sz.compression_ratio,
+                        sz.savings_pct,
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "| `{}` | {} | {:.2} | {} | {} | {} | {} | - | - | - | - | - |",
+                        c.suite,
+                        c.vcpus,
+                        lc.startup_ms,
+                        fmt_p50(&lc.capture_ms),
+                        fmt_p50(&lc.resume_inplace_ms),
+                        fmt_p50(&lc.restore_cold_ms),
+                        move_pair,
+                    );
+                }
+            }
+        } else {
+            let _ = writeln!(out, "\n## Cold-Boot Startup Latency\n");
+            let _ = writeln!(out, "| Suite | vCPUs | Startup (ms) |");
+            let _ = writeln!(out, "|---|---:|---:|");
+            for c in lifecycle_cells {
+                let lc = c.lifecycle.as_ref().unwrap();
                 let _ = writeln!(
                     out,
-                    "| `{}` | {} | {:.2} | {} | {} | {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.2}x ({:.1}% saved) |",
-                    c.suite,
-                    c.vcpus,
-                    lc.startup_ms,
-                    fmt_p50(&lc.capture_ms),
-                    fmt_p50(&lc.resume_inplace_ms),
-                    fmt_p50(&lc.restore_cold_ms),
-                    move_pair,
-                    (sz.meta_bytes as f64) / 1024.0,
-                    (sz.sparse_image_bytes as f64) / 1024.0,
-                    (sz.sparse_scratch_bytes as f64) / 1024.0,
-                    (sz.total_bytes as f64) / 1024.0,
-                    sz.compression_ratio,
-                    sz.savings_pct,
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "| `{}` | {} | {:.2} | {} | {} | {} | {} | - | - | - | - | - |",
-                    c.suite,
-                    c.vcpus,
-                    lc.startup_ms,
-                    fmt_p50(&lc.capture_ms),
-                    fmt_p50(&lc.resume_inplace_ms),
-                    fmt_p50(&lc.restore_cold_ms),
-                    move_pair,
+                    "| `{}` | {} | {:.2} |",
+                    c.suite, c.vcpus, lc.startup_ms
                 );
             }
         }
@@ -281,13 +331,22 @@ pub fn format_markdown_report(report: &SuiteReport) -> String {
         .filter(|c| c.smp_port_stats.is_some())
         .collect();
     if !smp_cells.is_empty() {
+        let sig_col = if is_macos {
+            let _ = writeln!(
+                out,
+                "\n## Hyperlight HVF SMP Per-Port Exit, SGI, & Dormant-AP Telemetry\n"
+            );
+            "Signal SGIs"
+        } else {
+            let _ = writeln!(
+                out,
+                "\n## Hyperlight SMP Per-Port Exit, MSI, & Dormant-AP Telemetry\n"
+            );
+            "Signal MSIs"
+        };
         let _ = writeln!(
             out,
-            "\n## Hyperlight SMP Per-Port Exit, MSI, & Dormant-AP Telemetry\n"
-        );
-        let _ = writeln!(
-            out,
-            "| Suite | vCPUs | VM Exits | VirtqNotify | Halt | SendIpi | ParkVcpu | Kick EINTR | Scalar OUT | Signal MSIs | Coalesced IPIs | Dormant AP Epochs |"
+            "| Suite | vCPUs | VM Exits | VirtqNotify | Halt | SendIpi | ParkVcpu | Kick EINTR | Scalar OUT | {sig_col} | Coalesced IPIs | Dormant AP Epochs |"
         );
         let _ = writeln!(
             out,
@@ -324,6 +383,14 @@ pub fn format_comparison_report(baseline: &SuiteReport, candidate: &SuiteReport)
         base_map.insert((c.suite.as_str(), c.vcpus), c);
     }
 
+    let any_kvm = baseline.cells.iter().any(|c| c.kvm_exits.available)
+        && candidate.cells.iter().any(|c| c.kvm_exits.available);
+    let exit_col = if any_kvm {
+        "KVM Exits Delta"
+    } else {
+        "VM Exits Delta"
+    };
+
     let mut out = String::with_capacity(6144);
     let _ = writeln!(out, "# Before vs. After Comparison Report\n");
     let _ = writeln!(
@@ -332,7 +399,7 @@ pub fn format_comparison_report(baseline: &SuiteReport, candidate: &SuiteReport)
     );
     let _ = writeln!(
         out,
-        "| Suite | vCPUs | Before p50 (ms) | After p50 (ms) | Speedup | Before Throughput | After Throughput | KVM Exits Delta | Host CPU Delta |"
+        "| Suite | vCPUs | Before p50 (ms) | After p50 (ms) | Speedup | Before Throughput | After Throughput | {exit_col} | Host CPU Delta |"
     );
     let _ = writeln!(out, "|---|---:|---:|---:|---:|---:|---:|---:|---:|");
 
@@ -355,6 +422,8 @@ pub fn format_comparison_report(baseline: &SuiteReport, candidate: &SuiteReport)
 
         let exit_delta = if before.kvm_exits.available && after.kvm_exits.available {
             fmt_pct_delta_u64(before.kvm_exits.exits, after.kvm_exits.exits)
+        } else if let (Some(bs), Some(as_)) = (before.smp_port_stats, after.smp_port_stats) {
+            fmt_pct_delta_u64(bs.vm_exits, as_.vm_exits)
         } else {
             "n/a".to_owned()
         };
@@ -555,5 +624,45 @@ mod tests {
         assert!(cmp.contains("**3.05x**"));
         assert!(cmp.contains("420 -> 260 (-38.1%)"));
         assert!(cmp.contains("3.90 -> 2.90 ms (-25.6%)"));
+    }
+
+    #[test]
+    fn renders_macos_hvf_report_and_smp_port_exit_deltas() {
+        let mut cell = sample_cell("idle-step", 4, 0.05, 20_000.0, 0);
+        cell.kvm_exits = KvmHardwareStats::default();
+        cell.smp_port_stats = Some(SmpPortStats {
+            host_calls: 8,
+            vm_exits: 8,
+            halt_exits: 8,
+            scalar_out_retirements: 8,
+            dormant_ap_epochs: 24,
+            ..Default::default()
+        });
+        cell.lifecycle = Some(LifecycleTelemetry {
+            startup_ms: 19.5,
+            ..Default::default()
+        });
+
+        let base = SuiteReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            generated_unix_s: 1_700_000_200,
+            host_os: "macos".to_owned(),
+            host_arch: "aarch64".to_owned(),
+            kernel_release: "Darwin 25.0.0".to_owned(),
+            cpu_model: "Apple M1 Max".to_owned(),
+            vcpus_tested: vec![4],
+            cells: vec![cell.clone()],
+        };
+        let md = format_markdown_report(&base);
+        assert!(md.contains("# Hyperlight macOS HVF SMP Benchmark Report"));
+        assert!(md.contains("## Host Process CPU & Host Driving Steps"));
+        assert!(md.contains("## Cold-Boot Startup Latency"));
+        assert!(md.contains("Signal SGIs"));
+
+        let mut cand = base.clone();
+        cand.cells[0].smp_port_stats.as_mut().unwrap().vm_exits = 6;
+        let cmp = format_comparison_report(&base, &cand);
+        assert!(cmp.contains("VM Exits Delta"));
+        assert!(cmp.contains("8 -> 6 (-25.0%)"));
     }
 }

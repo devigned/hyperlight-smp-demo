@@ -1,40 +1,117 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Low-level `#![no_std]` Linux x86-64 startup, POSIX wrappers, and `/dev/hlcall` framing.
+//! Low-level `#![no_std]` Linux (`x86_64` and `aarch64`) startup, POSIX wrappers,
+//! and `/dev/hlcall` framing.
 
 use core::arch::asm;
 use core::hint::spin_loop;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+#[cfg(target_arch = "x86_64")]
+use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 pub const PAGE_SIZE: usize = 4096;
 pub const STACK_BYTES: usize = 16 * PAGE_SIZE;
 
+#[cfg(target_arch = "x86_64")]
 const SYS_READ: usize = 0;
+#[cfg(target_arch = "x86_64")]
 const SYS_WRITE: usize = 1;
+#[cfg(target_arch = "x86_64")]
 const SYS_CLOSE: usize = 3;
+#[cfg(target_arch = "x86_64")]
 const SYS_FSTAT: usize = 5;
+#[cfg(target_arch = "x86_64")]
 const SYS_MMAP: usize = 9;
+#[cfg(target_arch = "x86_64")]
 const SYS_MUNMAP: usize = 11;
+#[cfg(target_arch = "x86_64")]
 const SYS_IOCTL: usize = 16;
+#[cfg(target_arch = "x86_64")]
 const SYS_PREAD64: usize = 17;
+#[cfg(target_arch = "x86_64")]
 const SYS_SCHED_YIELD: usize = 24;
+#[cfg(target_arch = "x86_64")]
 const SYS_MADVISE: usize = 28;
-const SYS_DUP2: usize = 33;
+#[cfg(target_arch = "x86_64")]
 const SYS_NANOSLEEP: usize = 35;
+#[cfg(target_arch = "x86_64")]
 const SYS_SOCKET: usize = 41;
+#[cfg(target_arch = "x86_64")]
 const SYS_SENDTO: usize = 44;
+#[cfg(target_arch = "x86_64")]
 const SYS_RECVFROM: usize = 45;
+#[cfg(target_arch = "x86_64")]
 const SYS_CLONE: usize = 56;
+#[cfg(target_arch = "x86_64")]
 const SYS_EXECVE: usize = 59;
+#[cfg(target_arch = "x86_64")]
 const SYS_EXIT: usize = 60;
+#[cfg(target_arch = "x86_64")]
 const SYS_WAIT4: usize = 61;
+#[cfg(target_arch = "x86_64")]
 const SYS_ARCH_PRCTL: usize = 158;
+#[cfg(target_arch = "x86_64")]
 const SYS_FUTEX: usize = 202;
+#[cfg(target_arch = "x86_64")]
 const SYS_CLOCK_GETTIME: usize = 228;
+#[cfg(target_arch = "x86_64")]
 const SYS_EXIT_GROUP: usize = 231;
+#[cfg(target_arch = "x86_64")]
 const SYS_OPENAT: usize = 257;
+#[cfg(target_arch = "x86_64")]
+const SYS_DUP3: usize = 292;
+#[cfg(target_arch = "x86_64")]
 const SYS_PIPE2: usize = 293;
+
+#[cfg(target_arch = "aarch64")]
+const SYS_DUP3: usize = 24;
+#[cfg(target_arch = "aarch64")]
+const SYS_IOCTL: usize = 29;
+#[cfg(target_arch = "aarch64")]
+const SYS_OPENAT: usize = 56;
+#[cfg(target_arch = "aarch64")]
+const SYS_CLOSE: usize = 57;
+#[cfg(target_arch = "aarch64")]
+const SYS_PIPE2: usize = 59;
+#[cfg(target_arch = "aarch64")]
+const SYS_READ: usize = 63;
+#[cfg(target_arch = "aarch64")]
+const SYS_WRITE: usize = 64;
+#[cfg(target_arch = "aarch64")]
+const SYS_PREAD64: usize = 67;
+#[cfg(target_arch = "aarch64")]
+const SYS_FSTAT: usize = 80;
+#[cfg(target_arch = "aarch64")]
+const SYS_EXIT: usize = 93;
+#[cfg(target_arch = "aarch64")]
+const SYS_EXIT_GROUP: usize = 94;
+#[cfg(target_arch = "aarch64")]
+const SYS_FUTEX: usize = 98;
+#[cfg(target_arch = "aarch64")]
+const SYS_NANOSLEEP: usize = 101;
+#[cfg(target_arch = "aarch64")]
+const SYS_CLOCK_GETTIME: usize = 113;
+#[cfg(target_arch = "aarch64")]
+const SYS_SCHED_YIELD: usize = 124;
+#[cfg(target_arch = "aarch64")]
+const SYS_SOCKET: usize = 198;
+#[cfg(target_arch = "aarch64")]
+const SYS_SENDTO: usize = 206;
+#[cfg(target_arch = "aarch64")]
+const SYS_RECVFROM: usize = 207;
+#[cfg(target_arch = "aarch64")]
+const SYS_MUNMAP: usize = 215;
+#[cfg(target_arch = "aarch64")]
+const SYS_CLONE: usize = 220;
+#[cfg(target_arch = "aarch64")]
+const SYS_EXECVE: usize = 221;
+#[cfg(target_arch = "aarch64")]
+const SYS_MMAP: usize = 222;
+#[cfg(target_arch = "aarch64")]
+const SYS_MADVISE: usize = 233;
+#[cfg(target_arch = "aarch64")]
+const SYS_WAIT4: usize = 260;
 
 const AT_FDCWD: isize = -100;
 const O_RDONLY: usize = 0;
@@ -51,6 +128,7 @@ const PROT_WRITE: usize = 2;
 const MAP_PRIVATE: usize = 0x02;
 const MAP_ANONYMOUS: usize = 0x20;
 const MADV_DONTNEED: usize = 4;
+#[cfg(target_arch = "x86_64")]
 pub const ARCH_SET_FS: usize = 0x1002;
 
 const FUTEX_WAIT: usize = 0;
@@ -85,6 +163,7 @@ pub const HLCALL_IOC_MAXLEN: usize = 0x8008_4801;
 const HLCALL_IOC_HOSTCALL: usize = 0xc038_4803;
 const HL_HOST_CALL_OK: u8 = 0;
 
+#[cfg(target_arch = "x86_64")]
 static HAS_RDTSCP: AtomicU32 = AtomicU32::new(0);
 
 #[repr(C)]
@@ -149,7 +228,10 @@ pub unsafe fn relocate_pie(base: usize, mut dyn_ptr: *const Elf64Dyn) {
     const DT_RELA: i64 = 7;
     const DT_RELASZ: i64 = 8;
     const DT_RELAENT: i64 = 9;
-    const R_X86_64_RELATIVE: u64 = 8;
+    #[cfg(target_arch = "x86_64")]
+    const R_RELATIVE: u64 = 8;
+    #[cfg(target_arch = "aarch64")]
+    const R_RELATIVE: u64 = 1027;
 
     if dyn_ptr.is_null() {
         return;
@@ -177,7 +259,7 @@ pub unsafe fn relocate_pie(base: usize, mut dyn_ptr: *const Elf64Dyn) {
     let end = cur.wrapping_add(rela_sz);
     while cur < end {
         let r = unsafe { read_volatile(cur as *const Elf64Rela) };
-        if (r.r_info & 0xffff_ffff) == R_X86_64_RELATIVE {
+        if (r.r_info & 0xffff_ffff) == R_RELATIVE {
             let slot = base.wrapping_add(r.r_offset as usize) as *mut usize;
             let val = (base as isize).wrapping_add(r.r_addend as isize) as usize;
             unsafe { write_volatile(slot, val) };
@@ -186,6 +268,7 @@ pub unsafe fn relocate_pie(base: usize, mut dyn_ptr: *const Elf64Dyn) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 pub fn probe_cpu_features() {
     let max_ext: u32;
     unsafe {
@@ -220,6 +303,10 @@ pub fn probe_cpu_features() {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+pub fn probe_cpu_features() {}
+
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub fn current_cpu(configured_vcpus: usize) -> u32 {
     if configured_vcpus <= 1 || HAS_RDTSCP.load(Ordering::Relaxed) == 0 {
@@ -238,6 +325,24 @@ pub fn current_cpu(configured_vcpus: usize) -> u32 {
     (aux & 0xff).min((configured_vcpus - 1) as u32)
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub fn current_cpu(configured_vcpus: usize) -> u32 {
+    if configured_vcpus <= 1 {
+        return 0;
+    }
+    let id: u64;
+    unsafe {
+        asm!(
+            "mrs {id}, tpidrro_el0",
+            id = out(reg) id,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    ((id as u32) & 0xff).min((configured_vcpus - 1) as u32)
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub fn rdtsc_ordered() -> u64 {
     let lo: u32;
@@ -254,6 +359,22 @@ pub fn rdtsc_ordered() -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub fn rdtsc_ordered() -> u64 {
+    let cnt: u64;
+    unsafe {
+        asm!(
+            "isb",
+            "mrs {cnt}, cntvct_el0",
+            cnt = out(reg) cnt,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    cnt
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn sc0(nr: usize) -> isize {
     let ret: isize;
@@ -269,6 +390,7 @@ unsafe fn sc0(nr: usize) -> isize {
     ret
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn sc1(nr: usize, a0: usize) -> isize {
     let ret: isize;
@@ -285,6 +407,7 @@ unsafe fn sc1(nr: usize, a0: usize) -> isize {
     ret
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn sc2(nr: usize, a0: usize, a1: usize) -> isize {
     let ret: isize;
@@ -302,6 +425,7 @@ unsafe fn sc2(nr: usize, a0: usize, a1: usize) -> isize {
     ret
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn sc3(nr: usize, a0: usize, a1: usize, a2: usize) -> isize {
     let ret: isize;
@@ -320,6 +444,7 @@ unsafe fn sc3(nr: usize, a0: usize, a1: usize, a2: usize) -> isize {
     ret
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn sc4(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
     let ret: isize;
@@ -339,6 +464,7 @@ unsafe fn sc4(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
     ret
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn sc6(
     nr: usize,
@@ -368,8 +494,130 @@ unsafe fn sc6(
     ret
 }
 
-pub fn set_tls_fs(tp: usize) -> bool {
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn sc0(nr: usize) -> isize {
+    let ret: isize;
+    unsafe {
+        asm!(
+            "svc #0",
+            in("x8") nr,
+            lateout("x0") ret,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn sc1(nr: usize, a0: usize) -> isize {
+    let ret: isize;
+    unsafe {
+        asm!(
+            "svc #0",
+            in("x8") nr,
+            inlateout("x0") a0 => ret,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn sc2(nr: usize, a0: usize, a1: usize) -> isize {
+    let ret: isize;
+    unsafe {
+        asm!(
+            "svc #0",
+            in("x8") nr,
+            inlateout("x0") a0 => ret,
+            in("x1") a1,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn sc3(nr: usize, a0: usize, a1: usize, a2: usize) -> isize {
+    let ret: isize;
+    unsafe {
+        asm!(
+            "svc #0",
+            in("x8") nr,
+            inlateout("x0") a0 => ret,
+            in("x1") a1,
+            in("x2") a2,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn sc4(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    let ret: isize;
+    unsafe {
+        asm!(
+            "svc #0",
+            in("x8") nr,
+            inlateout("x0") a0 => ret,
+            in("x1") a1,
+            in("x2") a2,
+            in("x3") a3,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn sc6(
+    nr: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) -> isize {
+    let ret: isize;
+    unsafe {
+        asm!(
+            "svc #0",
+            in("x8") nr,
+            inlateout("x0") a0 => ret,
+            in("x1") a1,
+            in("x2") a2,
+            in("x3") a3,
+            in("x4") a4,
+            in("x5") a5,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn set_tls_tp(tp: usize) -> bool {
     unsafe { sc2(SYS_ARCH_PRCTL, ARCH_SET_FS, tp) >= 0 }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn set_tls_tp(tp: usize) -> bool {
+    unsafe {
+        asm!(
+            "msr tpidr_el0, {tp}",
+            tp = in(reg) tp,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    true
 }
 
 pub fn exit_thread(code: i32) -> ! {
@@ -500,14 +748,16 @@ pub fn close_fd(fd: usize) -> isize {
 }
 
 pub fn fstat_len(fd: usize) -> Result<u64, isize> {
-    let mut st = [0u8; 144];
-    let rc = unsafe { sc2(SYS_FSTAT, fd, st.as_mut_ptr() as usize) };
+    #[repr(C, align(16))]
+    struct StatBuf([u8; 160]);
+    let mut st = StatBuf([0u8; 160]);
+    let rc = unsafe { sc2(SYS_FSTAT, fd, st.0.as_mut_ptr() as usize) };
     if rc < 0 {
         return Err(rc);
     }
-    // Linux x86-64 `struct stat`: `st_size` is an `i64` at byte offset 48.
+    // Linux `x86_64` and `aarch64` `struct stat`: `st_size` is an `i64` at byte offset 48.
     let size = i64::from_le_bytes([
-        st[48], st[49], st[50], st[51], st[52], st[53], st[54], st[55],
+        st.0[48], st.0[49], st.0[50], st.0[51], st.0[52], st.0[53], st.0[54], st.0[55],
     ]);
     Ok(size.max(0) as u64)
 }
@@ -690,15 +940,19 @@ pub fn spawn_thread(
         return false;
     }
     let stack_top = base + STACK_BYTES;
-    let tcb_addr = stack_top;
+    // Place the TCB 64 bytes into the dedicated page above `stack_top` so both
+    // x86-64 Variant II (`[tp]`) and AArch64 Variant I (`[tp..tp+16]`) have
+    // clean zeroed padding disjoint from `[stack_top - 16 .. stack_top]`.
+    let tcb_addr = stack_top + 64;
     unsafe {
         write_volatile(tcb_addr as *mut usize, tcb_addr);
         write_volatile((stack_top - 16) as *mut usize, arg);
         write_volatile((stack_top - 8) as *mut usize, entry as usize);
     }
     child_tid.store(1, Ordering::Release);
-    let ret: isize;
-    unsafe {
+    #[cfg(target_arch = "x86_64")]
+    let ret: isize = unsafe {
+        let r: isize;
         asm!(
             "syscall",
             "test rax, rax",
@@ -709,7 +963,7 @@ pub fn spawn_thread(
             "call rax",
             "ud2",
             "2:",
-            inlateout("rax") SYS_CLONE => ret,
+            inlateout("rax") SYS_CLONE => r,
             in("rdi") THREAD_FLAGS,
             in("rsi") stack_top - 16,
             in("rdx") (parent_tid as *const AtomicI32) as usize,
@@ -719,7 +973,33 @@ pub fn spawn_thread(
             out("r11") _,
             options(nostack),
         );
-    }
+        r
+    };
+    #[cfg(target_arch = "aarch64")]
+    let ret: isize = unsafe {
+        // Linux aarch64 `clone(flags, sp, parent_tid, tlsp, child_tid)` swaps
+        // `tlsp` (`x3`) and `child_tid` (`x4`) relative to x86-64, and requires
+        // `sp` (`x1`) to remain 16-byte aligned across child startup.
+        let r: isize;
+        asm!(
+            "svc #0",
+            "cbnz x0, 2f",
+            "ldp x0, x9, [sp], #16",
+            "mov x29, #0",
+            "mov x30, #0",
+            "blr x9",
+            "brk #1",
+            "2:",
+            in("x8") SYS_CLONE,
+            inlateout("x0") THREAD_FLAGS => r,
+            in("x1") stack_top - 16,
+            in("x2") (parent_tid as *const AtomicI32) as usize,
+            in("x3") tcb_addr,
+            in("x4") (child_tid as *const AtomicI32) as usize,
+            options(nostack),
+        );
+        r
+    };
     ret > 0
 }
 
@@ -735,10 +1015,13 @@ pub fn join_thread(child_tid: &AtomicI32) {
 
 extern "C" fn vfork_child_trampoline(args: *const VforkExecArgs) -> ! {
     let a = unsafe { &*args };
-    if a.stdin_fd >= 0 && a.stdin_fd != 0 && unsafe { sc2(SYS_DUP2, a.stdin_fd as usize, 0) } < 0 {
+    if a.stdin_fd >= 0 && a.stdin_fd != 0 && unsafe { sc3(SYS_DUP3, a.stdin_fd as usize, 0, 0) } < 0
+    {
         exit_thread(121);
     }
-    if a.stdout_fd >= 0 && a.stdout_fd != 1 && unsafe { sc2(SYS_DUP2, a.stdout_fd as usize, 1) } < 0
+    if a.stdout_fd >= 0
+        && a.stdout_fd != 1
+        && unsafe { sc3(SYS_DUP3, a.stdout_fd as usize, 1, 0) } < 0
     {
         exit_thread(122);
     }
@@ -813,28 +1096,31 @@ pub fn spawn_vfork_execve(
             },
         );
         write_volatile(
-            (child_sp + 8) as *mut usize,
+            child_sp as *mut usize,
             (&raw const (*frame_ptr).args) as usize,
         );
+        let child_fn: extern "C" fn(*const VforkExecArgs) -> ! = vfork_child_trampoline;
+        write_volatile((child_sp + 8) as *mut usize, child_fn as usize);
     }
 
     let mut retries = 0u32;
     let ret = loop {
-        let r: isize;
-        unsafe {
+        #[cfg(target_arch = "x86_64")]
+        let r: isize = unsafe {
+            let out_r: isize;
             asm!(
                 "syscall",
                 "test rax, rax",
                 "jnz 2f",
                 "xor ebp, ebp",
                 "pop rdi",
-                "call {child}",
+                "pop rax",
+                "call rax",
                 "ud2",
                 "2:",
-                child = sym vfork_child_trampoline,
-                inlateout("rax") SYS_CLONE => r,
+                inlateout("rax") SYS_CLONE => out_r,
                 in("rdi") VFORK_FLAGS,
-                in("rsi") child_sp + 8,
+                in("rsi") child_sp,
                 in("rdx") 0usize,
                 in("r10") 0usize,
                 in("r8") 0usize,
@@ -842,7 +1128,30 @@ pub fn spawn_vfork_execve(
                 out("r11") _,
                 options(nostack),
             );
-        }
+            out_r
+        };
+        #[cfg(target_arch = "aarch64")]
+        let r: isize = unsafe {
+            let out_r: isize;
+            asm!(
+                "svc #0",
+                "cbnz x0, 2f",
+                "ldp x0, x9, [sp], #16",
+                "mov x29, #0",
+                "mov x30, #0",
+                "blr x9",
+                "brk #1",
+                "2:",
+                in("x8") SYS_CLONE,
+                inlateout("x0") VFORK_FLAGS => out_r,
+                in("x1") child_sp,
+                in("x2") 0usize,
+                in("x3") 0usize,
+                in("x4") 0usize,
+                options(nostack),
+            );
+            out_r
+        };
         if r == EAGAIN && retries < 20_000 {
             retries += 1;
             yield_now();

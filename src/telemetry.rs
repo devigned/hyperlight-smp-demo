@@ -230,8 +230,8 @@ pub struct HostStepMetrics {
     pub host_callbacks: u64,
 }
 
-/// Per-port Hyperlight KVM SMP exit, MSI, IPI-coalescing, and dormant-AP counters
-/// read from `AppSandbox::kvm_smp_exit_stats()` outside timed intervals.
+/// Per-port Hyperlight SMP exit, MSI/SGI, IPI-coalescing, and dormant-AP counters
+/// read from `AppSandbox::smp_exit_stats()` outside timed intervals.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmpPortStats {
     pub host_calls: u64,

@@ -2,7 +2,7 @@
 name = "hyperlight-smp-demo"
 version = "0.1.0"
 edition = "2024"
-description = "Linux KVM multi-vCPU showcase and benchmark suite for Hyperlight + Unikraft"
+description = "Linux KVM and macOS Hypervisor.framework multi-vCPU showcase and benchmark suite for Hyperlight + Unikraft"
 license = "Apache-2.0"
 repository = "https://github.com/devigned/hyperlight-smp-demo"
 readme = "README.md"
@@ -11,11 +11,12 @@ readme = "README.md"
 default = []
 smp = ["hyperlight-unikraft/smp"]
 kvm-smp = ["smp", "hyperlight-unikraft/smp-embedded-guest"]
+hvf-smp = ["smp", "hyperlight-unikraft/smp-embedded-guest"]
 
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
-hyperlight-unikraft = { git = "https://github.com/devigned/hyperlight-unikraft.git", rev = "77671501381f7f93602a779cbae3e1ca0ed7bdf1", default-features = false }
+hyperlight-unikraft = { git = "https://github.com/devigned/hyperlight-unikraft.git", rev = "3ca7790e532e530979e037b25bbd3d4422223058", default-features = false }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

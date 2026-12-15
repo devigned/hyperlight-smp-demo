@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Self-contained `#![no_std]` `#![no_main]` static-PIE Linux x86-64 guest
-//! benchmark driver for the Hyperlight + Unikraft Linux KVM SMP showcase.
+//! Self-contained `#![no_std]` `#![no_main]` static-PIE Linux (`x86_64` and `aarch64`)
+//! guest benchmark driver for the Hyperlight + Unikraft multi-vCPU showcase.
 
 #![no_std]
 #![no_main]
@@ -9,16 +9,17 @@
 mod runtime;
 mod workloads;
 
-use core::arch::global_asm;
+use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
 
 use crate::runtime::{
     Elf64Dyn, HLCALL_IOC_MAXLEN, cstr_bytes, exit_process, fc_extract, ioctl_u64, mmap_anon,
-    open_path, parse_u64, probe_cpu_features, read_some, relocate_pie, set_tls_fs, split_ws,
+    open_path, parse_u64, probe_cpu_features, read_some, relocate_pie, set_tls_tp, split_ws,
     write_all,
 };
 
+#[cfg(target_arch = "x86_64")]
 global_asm!(
     ".global _start",
     ".weak _DYNAMIC",
@@ -31,6 +32,26 @@ global_asm!(
     "lea rsi, [rip + _DYNAMIC]",
     "call {entry}",
     "ud2",
+    entry = sym guest_entry,
+);
+
+#[cfg(target_arch = "aarch64")]
+global_asm!(
+    ".global _start",
+    ".weak _DYNAMIC",
+    ".hidden _DYNAMIC",
+    "_start:",
+    "mov x29, #0",
+    "mov x30, #0",
+    "mov x9, sp",
+    "and sp, x9, #-16",
+    "mov x2, x9",
+    "adrp x0, __ehdr_start",
+    "add x0, x0, :lo12:__ehdr_start",
+    "adrp x1, _DYNAMIC",
+    "add x1, x1, :lo12:_DYNAMIC",
+    "bl {entry}",
+    "brk #1",
     entry = sym guest_entry,
 );
 
@@ -52,7 +73,10 @@ pub unsafe extern "C" fn memcpy(
     let s = src.cast::<u8>();
     let mut i = 0;
     while i < n {
-        unsafe { *d.add(i) = *s.add(i) };
+        unsafe {
+            *d.add(i) = *s.add(i);
+            asm!("", options(nomem, nostack, preserves_flags));
+        }
         i += 1;
     }
     dst
@@ -72,7 +96,10 @@ pub unsafe extern "C" fn memmove(
         let mut i = n;
         while i > 0 {
             i -= 1;
-            unsafe { *d.add(i) = *s.add(i) };
+            unsafe {
+                *d.add(i) = *s.add(i);
+                asm!("", options(nomem, nostack, preserves_flags));
+            }
         }
         dst
     }
@@ -88,7 +115,10 @@ pub unsafe extern "C" fn memset(
     let byte = val as u8;
     let mut i = 0;
     while i < n {
-        unsafe { *d.add(i) = byte };
+        unsafe {
+            *d.add(i) = byte;
+            asm!("", options(nomem, nostack, preserves_flags));
+        }
         i += 1;
     }
     dst
@@ -123,6 +153,12 @@ pub unsafe extern "C" fn bcmp(
     unsafe { memcmp(a, b, n) }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[unsafe(no_mangle)]
+pub extern "C" fn getauxval(_kind: usize) -> usize {
+    0
+}
+
 fn dispatch_command(
     hlcall_fd: usize,
     verb: &[u8],
@@ -153,7 +189,7 @@ extern "C" fn guest_entry(base: usize, dyn_ptr: *const Elf64Dyn, orig_sp: *const
     let mut local_tcb = EntryTcb([0usize; 64]);
     let tp = (&raw mut local_tcb.0[32]) as usize;
     unsafe { write_volatile(tp as *mut usize, tp) };
-    if !set_tls_fs(tp) {
+    if !set_tls_tp(tp) {
         exit_process(102);
     }
 

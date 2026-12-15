@@ -2,8 +2,8 @@
 
 //! Pure-Rust SVR4 `newc` (`070701`) CPIO archive writer and inspector.
 //!
-//! Packs the self-contained x86-64 static-PIE guest benchmark binary into an
-//! in-memory initrd image without invoking external `cpio` tools.
+//! Packs the self-contained x86-64 or aarch64 static-PIE guest benchmark binary
+//! into an in-memory initrd image without invoking external `cpio` tools.
 
 use anyhow::{Context, Result, bail};
 
@@ -22,8 +22,8 @@ pub const GUEST_DRIVER_ABS_PATH: &str = "/usr/local/bin/smp_showcase_guest";
 
 /// Low SMP read-only initrd window ceiling (`17,547,264` bytes).
 pub const SMP_INITRD_LOW_MAX_BYTES: usize = 0x010b_c000;
-/// High SMP read-only initrd window ceiling (`71,413,760` bytes).
-pub const SMP_INITRD_HIGH_MAX_BYTES: usize = 0x0441_b000;
+/// High SMP read-only initrd window ceiling (`268,435,456` bytes, `256 MiB`).
+pub const SMP_INITRD_HIGH_MAX_BYTES: usize = 0x1000_0000;
 
 /// Parsed metadata for one entry inside a `newc` CPIO archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
