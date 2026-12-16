@@ -2,7 +2,9 @@
 
 Measured end-to-end performance comparison across `1, 2, 4, 8` vCPUs on Linux
 x86-64 KVM (`enable_apicv=N`), comparing the stopped-machine correctness
-baseline against the optimized ABI-14 multi-vCPU host/guest stack.
+baseline against the optimized ABI-14 multi-vCPU host/guest stack. For
+side-by-side comparison with Linux MSHV, Windows WHP, and macOS HVF, see
+[`benchmarks/cross-platform-smp-comparison.md`](cross-platform-smp-comparison.md).
 
 ## Testbed and Dependency Tuples
 

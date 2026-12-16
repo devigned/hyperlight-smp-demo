@@ -2,8 +2,8 @@
 
 `hyperlight-smp-demo` measures multi-vCPU scaling, concurrent host I/O, and
 (on Linux KVM) 1-to-1 `PausedMachine` live moves for Unikraft unikernels running
-on Linux `x86-64` KVM and macOS Apple Silicon `Hypervisor.framework` (`HVF`)
-under Hyperlight.
+on Linux `x86-64` KVM, Linux `x86-64` MSHV (`/dev/mshv`), macOS Apple Silicon
+`Hypervisor.framework` (`HVF`), and Windows `x86-64` WHP under Hyperlight.
 
 ## Synopsis
 
@@ -38,9 +38,10 @@ memory at `/usr/local/bin/smp_showcase_guest`.
   `elfloader` (`x86_64` or `arm64`) against the showcase CPIO.
 - **2, 4, 8 vCPUs:** `SandboxBuilder::from_embedded_smp_elf` (or
   `SandboxBuilder::from_kernel(elf).smp_cpl0_syscalls(true)`) boots the SMP
-  `elfloader` against a pre-sealed `SealedSmpInitrd` (`SealedKvmSmpInitrd`
-  `memfd` on Linux `x86_64` KVM; `SealedHvfSmpInitrd` page-aligned buffer on
-  macOS Apple Silicon HVF) using the identical CPIO and guest binary, so scaling
+  `elfloader` against a pre-sealed `SealedSmpInitrd` (`SealedKvmSmpInitrd` on
+  Linux `x86_64` KVM, `SealedMshvSmpInitrd` on Linux `x86_64` MSHV,
+  `SealedHvfSmpInitrd` on macOS Apple Silicon HVF, and `SealedWhpSmpInitrd` on
+  Windows `x86_64` WHP) using the identical CPIO and guest binary, so scaling
   ratios compare identical guest instructions and problem sizes.
 
 Every multi-vCPU cell verifies:
@@ -59,7 +60,7 @@ Every multi-vCPU cell verifies:
 | `pipeline` | `proc_pipeline` | Concurrent 3-stage `emit \| transform \| verify` Unix pipelines (`vfork` + `execve` + `pipe2`) streaming `32 KiB` per pipeline across `vcpus`. |
 | `hostio` | `host_io` | Concurrent per-vCPU `hostfs` `openat`/`fstat`/`pread64` (`16 KiB` chunks) across all APs paired with concurrent BSP `HLCALL_IOC_HOSTCALL` (`kv.hash`) host callbacks. |
 | `net` | `host_net` | Concurrent AP `1,024`-byte UDP loopback datagram echo round-trips through `hostnet` (`NetworkPolicy::AllowAll`). |
-| `move` | `move_init` + `move_epochs` | Linux `x86-64` KVM only: low-latency (`~25 ms`) 1-to-1 `PausedMachine` live moves (`move_kvm_smp`, `pause_kvm_smp` + `resume_paused_kvm_smp`, `pause_kvm_smp` + `restore_paused_kvm_smp`) over a live `2 MiB` multi-thread `mmap` + `MADV_DONTNEED` working set. Skipped by `--suite all` on macOS HVF (`Hypervisor.framework` permits one VM per process). |
+| `move` | `move_init` + `move_epochs` | Linux `x86-64` KVM only: low-latency (`~25 ms`) 1-to-1 `PausedMachine` live moves (`move_kvm_smp`, `pause_kvm_smp` + `resume_paused_kvm_smp`, `pause_kvm_smp` + `restore_paused_kvm_smp`) over a live `2 MiB` multi-thread `mmap` + `MADV_DONTNEED` working set. Skipped by `--suite all` on Linux MSHV, macOS HVF, and Windows WHP. |
 | `idle-step` | `idle_noop` | Minimal `/dev/hlcall` round-trip latency and baseline VM exits per quiescent boundary step. |
 | `python-boot` | CPython 3.12 initrd | Cold CPIO boot and 4-thread Python execution across `1, 2, 4, 8` vCPUs (plus live `PausedMachine` move and sparse payload ratio on Linux `x86-64` KVM). |
 
@@ -71,14 +72,16 @@ or guest instrumentation overhead:
 1. **Wall-clock latency & throughput:** `min`, `p50`, `p95`, `p99`, `max`, and
    `mean` milliseconds across timed iterations (`Instant`), alongside guest
    monotonic nanoseconds (`clock_gettime(CLOCK_MONOTONIC)`).
-2. **Host process CPU time:** `getrusage(RUSAGE_SELF)` `ru_utime + ru_stime`
-   reported separately from wall time (`total_cpu_ms`, `% of wall`, and RSS).
+2. **Host process CPU time & RSS:** `getrusage(RUSAGE_SELF)` (`ru_utime +
+   ru_stime`, `ru_maxrss`) on Unix and `GetProcessTimes` +
+   `K32GetProcessMemoryInfo` (`PeakWorkingSetSize`) on Windows, reported
+   separately from wall time (`total_cpu_ms`, `% of wall`, and RSS).
 3. **Host driving steps:** `AppSandbox::submit` dispatches, `AppSandbox::step`
    turns, and registered host-function invocations.
 4. **Per-port SMP exit telemetry (`AppSandbox::smp_exit_stats`):** `VM Exits`,
    `VirtqNotify`, `Halt`, `SendIpi`, `ParkVcpu`, `Kick EINTR`, `Scalar OUT`,
-   `Signal MSIs` / `Signal SGIs`, `Coalesced IPIs`, and `Dormant AP Epochs` on
-   both Linux `x86-64` KVM and macOS Apple Silicon HVF.
+   `Signal MSIs` / `Signal SGIs`, `Coalesced IPIs`, and `Dormant AP Epochs`
+   across Linux KVM, Linux MSHV, macOS HVF, and Windows WHP.
 5. **Linux KVM kernel binary stats (`src/telemetry.rs`):** on Linux, scans
    `/proc/self/fd` while a VM is live, locates `anon_inode:kvm-vm` and
    `anon_inode:kvm-vcpu:*` descriptors, invokes `ioctl(fd, KVM_GET_STATS_FD, 0)`
@@ -99,7 +102,7 @@ Rebuild both static-PIE guest ELFs (`guest/bin/smp_showcase_guest-x86_64` and
 ./scripts/build-guest.sh
 ```
 
-Run offline unit and CLI tests (macOS or Linux, no hypervisor required):
+Run offline unit and CLI tests (Linux, macOS, or Windows, no hypervisor required):
 
 ```sh
 cargo test
@@ -135,6 +138,32 @@ HLUK_SMP_CPL0_ELF=/path/to/elfloader_hyperlight-x86_64 \
   --markdown artifacts/baseline.md
 ```
 
+Build and run on Linux `x86-64` MSHV (`/dev/mshv`):
+
+```sh
+HLUK_SMP_CPL0_ELF=/path/to/elfloader_hyperlight-x86_64 \
+  cargo build --release --features mshv-smp
+
+./target/release/hyperlight-smp-demo \
+  --suite all \
+  --cpus 1,2,4,8 \
+  --json artifacts/mshv-x86_64.json \
+  --markdown artifacts/mshv-x86_64.md
+```
+
+Build and run on Windows `x86-64` WHP:
+
+```powershell
+$env:HLUK_SMP_CPL0_ELF = "C:\path\to\elfloader_hyperlight-x86_64"
+cargo build --release --features whp-smp
+
+.\target\release\hyperlight-smp-demo.exe `
+  --suite all `
+  --cpus 1,2,4,8 `
+  --json artifacts\whp-x86_64.json `
+  --markdown artifacts\whp-x86_64.md
+```
+
 Compare a candidate run against a saved baseline:
 
 ```sh
@@ -148,14 +177,20 @@ Compare a candidate run against a saved baseline:
 
 ## Measured Results
 
+- **Cross-Platform Hypervisor Comparison (`KVM`, `MSHV`, `WHP`, `HVF`):**
+  [`benchmarks/cross-platform-smp-comparison.md`](benchmarks/cross-platform-smp-comparison.md)
 - **Linux `x86-64` KVM (`1, 2, 4, 8` vCPUs, 31 cells):**
   [`benchmarks/kvm-smp-report.md`](benchmarks/kvm-smp-report.md)
+- **Linux `x86-64` MSHV (`1, 2, 4, 8` vCPUs, 28 cells):**
+  [`benchmarks/mshv-smp-report.md`](benchmarks/mshv-smp-report.md)
+- **Windows `x86-64` WHP (`1, 2, 4, 8` vCPUs, 28 cells):**
+  [`benchmarks/windows-whp-smp-report.md`](benchmarks/windows-whp-smp-report.md)
 - **macOS Apple Silicon `Hypervisor.framework` (`1, 2, 4, 8` vCPUs, 28 cells):**
   [`benchmarks/macos-hvf-smp-report.md`](benchmarks/macos-hvf-smp-report.md)
 
 ## Dependencies
 
 Pinned upstream revisions:
-- `devigned/hyperlight-unikraft` (`3ca7790e532e530979e037b25bbd3d4422223058`)
-- `devigned/hyperlight` (`6da2704a6407c4c570dc841f6a86565428460711`)
-- `devigned/unikraft` (`c997006e702728c9de914e14d0ed39eb5222a924`)
+- `devigned/hyperlight-unikraft` (`80d3a587a087f125b1a67605a4a88eb1144f5090`)
+- `devigned/hyperlight` (`d92f78fb72601845dc3aa4c9e1397c9db28186cb`)
+- `devigned/unikraft` (`e027c84cf05fac3273fbdd031d86c86a8c2ade3c`)

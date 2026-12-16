@@ -1,8 +1,11 @@
 # macOS Apple Silicon HVF Multi-vCPU Benchmark Report
 
 Measured end-to-end multi-vCPU performance across `1, 2, 4, 8` vCPUs on macOS
-Apple Silicon `Hypervisor.framework` (`HVF`), paired with the Linux `x86_64`
-KVM report in [`benchmarks/kvm-smp-report.md`](kvm-smp-report.md).
+Apple Silicon `Hypervisor.framework` (`HVF`), paired with
+[`benchmarks/kvm-smp-report.md`](kvm-smp-report.md),
+[`benchmarks/mshv-smp-report.md`](mshv-smp-report.md),
+[`benchmarks/windows-whp-smp-report.md`](windows-whp-smp-report.md), and
+[`benchmarks/cross-platform-smp-comparison.md`](cross-platform-smp-comparison.md).
 
 ## Testbed and Dependency Tuples
 
