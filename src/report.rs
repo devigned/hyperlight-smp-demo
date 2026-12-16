@@ -81,11 +81,18 @@ impl SuiteReport {
 /// Render a `SuiteReport` as a concise Unix-style Markdown document.
 pub fn format_markdown_report(report: &SuiteReport) -> String {
     let mut out = String::with_capacity(8192);
-    let is_macos = report.host_os == "macos";
+    let host_lower = report.host_os.to_ascii_lowercase();
+    let is_macos = host_lower.starts_with("macos");
+    let is_windows = host_lower.starts_with("windows");
+    let is_mshv = host_lower.contains("mshv");
     let any_kvm_exits = report.cells.iter().any(|c| c.kvm_exits.available);
 
     if is_macos {
         let _ = writeln!(out, "# Hyperlight macOS HVF SMP Benchmark Report\n");
+    } else if is_windows {
+        let _ = writeln!(out, "# Hyperlight Windows WHP SMP Benchmark Report\n");
+    } else if is_mshv {
+        let _ = writeln!(out, "# Hyperlight Linux MSHV SMP Benchmark Report\n");
     } else {
         let _ = writeln!(out, "# Hyperlight KVM SMP Benchmark Report\n");
     }
@@ -337,6 +344,18 @@ pub fn format_markdown_report(report: &SuiteReport) -> String {
                 "\n## Hyperlight HVF SMP Per-Port Exit, SGI, & Dormant-AP Telemetry\n"
             );
             "Signal SGIs"
+        } else if is_windows {
+            let _ = writeln!(
+                out,
+                "\n## Hyperlight WHP SMP Per-Port Exit, Interrupt, & Dormant-AP Telemetry\n"
+            );
+            "Signal MSIs"
+        } else if is_mshv {
+            let _ = writeln!(
+                out,
+                "\n## Hyperlight MSHV SMP Per-Port Exit, Interrupt, & Dormant-AP Telemetry\n"
+            );
+            "Signal MSIs"
         } else {
             let _ = writeln!(
                 out,
@@ -664,5 +683,27 @@ mod tests {
         let cmp = format_comparison_report(&base, &cand);
         assert!(cmp.contains("VM Exits Delta"));
         assert!(cmp.contains("8 -> 6 (-25.0%)"));
+
+        let whp = SuiteReport {
+            host_os: "windows (whp)".to_owned(),
+            host_arch: "x86_64".to_owned(),
+            kernel_release: "Windows 10.0.26100".to_owned(),
+            cpu_model: "INTEL(R) XEON(R) PLATINUM 8573C".to_owned(),
+            ..base.clone()
+        };
+        let whp_md = format_markdown_report(&whp);
+        assert!(whp_md.contains("# Hyperlight Windows WHP SMP Benchmark Report"));
+        assert!(whp_md.contains("## Hyperlight WHP SMP Per-Port Exit"));
+
+        let mshv = SuiteReport {
+            host_os: "linux (mshv)".to_owned(),
+            host_arch: "x86_64".to_owned(),
+            kernel_release: "6.6.85.1-2.azl3".to_owned(),
+            cpu_model: "INTEL(R) XEON(R) PLATINUM 8573C".to_owned(),
+            ..base
+        };
+        let mshv_md = format_markdown_report(&mshv);
+        assert!(mshv_md.contains("# Hyperlight Linux MSHV SMP Benchmark Report"));
+        assert!(mshv_md.contains("## Hyperlight MSHV SMP Per-Port Exit"));
     }
 }

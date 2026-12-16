@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Benchmark suite execution engine driving `hyperlight_unikraft` sandboxes across
-//! `1, 2, 4, 8` vCPUs on Linux x86-64 KVM and macOS Apple Silicon `Hypervisor.framework`,
-//! recording wall-clock, `getrusage`, host-step, hardware/per-port exit, and
-//! `PausedMachine` lifecycle telemetry.
+//! `1, 2, 4, 8` vCPUs on Linux x86-64 KVM, Linux x86-64 MSHV, macOS Apple Silicon
+//! `Hypervisor.framework`, and Windows x86-64 WHP, recording wall-clock, host process
+//! CPU/RSS, host-step, hardware/per-port exit, and `PausedMachine` lifecycle telemetry.
 
 use std::collections::BTreeMap;
 use std::net::UdpSocket;
@@ -234,11 +234,81 @@ pub fn parse_cpu_list(spec: &str) -> Result<Vec<u32>> {
     Ok(out)
 }
 
+/// Active Linux hypervisor backend (`KVM` vs `MSHV`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxHypervisorBackend {
+    Kvm,
+    Mshv,
+}
+
+/// Classify the active Linux hypervisor from `/dev/kvm`, `/dev/mshv`, and whether
+/// the binary was compiled with `mshv` support (matching `hyperlight-host`'s
+/// `get_available_hypervisor()` precedence).
+pub const fn classify_linux_hypervisor(
+    has_dev_kvm: bool,
+    has_dev_mshv: bool,
+    mshv_feature: bool,
+) -> LinuxHypervisorBackend {
+    if has_dev_mshv && (mshv_feature || !has_dev_kvm) {
+        LinuxHypervisorBackend::Mshv
+    } else if has_dev_kvm {
+        LinuxHypervisorBackend::Kvm
+    } else if mshv_feature {
+        LinuxHypervisorBackend::Mshv
+    } else {
+        LinuxHypervisorBackend::Kvm
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn active_linux_hypervisor() -> LinuxHypervisorBackend {
+    classify_linux_hypervisor(
+        Path::new("/dev/kvm").exists(),
+        Path::new("/dev/mshv").exists(),
+        cfg!(feature = "mshv"),
+    )
+}
+
+fn supports_live_move() -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        active_linux_hypervisor() == LinuxHypervisorBackend::Kvm
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+fn live_move_unsupported_reason() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macOS Hypervisor.framework permits one VM per process"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "active host hypervisor is Windows WHP"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "active host hypervisor is Linux MSHV (`/dev/mshv`)"
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    {
+        "unsupported host platform"
+    }
+}
+
 #[cfg(all(
     feature = "smp",
     any(
         all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64")
     )
 ))]
 type PresealedSmpInitrd = hyperlight_unikraft::SealedSmpInitrd;
@@ -247,7 +317,8 @@ type PresealedSmpInitrd = hyperlight_unikraft::SealedSmpInitrd;
     feature = "smp",
     any(
         all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64")
     )
 )))]
 #[derive(Clone, Copy)]
@@ -258,7 +329,8 @@ fn seal_smp_initrd_bytes(bytes: &[u8]) -> Result<PresealedSmpInitrd> {
         feature = "smp",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64")
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "windows", target_arch = "x86_64")
         )
     ))]
     {
@@ -268,7 +340,8 @@ fn seal_smp_initrd_bytes(bytes: &[u8]) -> Result<PresealedSmpInitrd> {
         feature = "smp",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64")
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "windows", target_arch = "x86_64")
         )
     )))]
     {
@@ -282,7 +355,8 @@ fn seal_smp_initrd_file(path: &Path) -> Result<PresealedSmpInitrd> {
         feature = "smp",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64")
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "windows", target_arch = "x86_64")
         )
     ))]
     {
@@ -293,7 +367,8 @@ fn seal_smp_initrd_file(path: &Path) -> Result<PresealedSmpInitrd> {
         feature = "smp",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64")
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "windows", target_arch = "x86_64")
         )
     )))]
     {
@@ -327,10 +402,10 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
     let run_pipeline = has_suite(SuiteSelector::Pipeline);
     let run_hostio = has_suite(SuiteSelector::HostIo);
     let run_net = has_suite(SuiteSelector::Net);
-    // 1-to-1 `PausedMachine` live move requires 2 concurrent VMs in one process
-    // (Linux x86-64 KVM); on non-Linux hosts `--suite all` skips `move`, while
-    // explicit `--suite move` surfaces a clear platform error.
-    let run_move = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    // 1-to-1 `PausedMachine` live move requires 2 concurrent VMs on Linux
+    // x86-64 KVM; on Linux MSHV, macOS HVF, and Windows WHP `--suite all` skips
+    // `move`, while explicit `--suite move` surfaces a clear platform error.
+    let run_move = if supports_live_move() {
         has_suite(SuiteSelector::Move)
     } else {
         cfg.suites.contains(&SuiteSelector::Move)
@@ -460,7 +535,7 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
         cells.extend(run_python_boot_suite(cfg, py_cpio).await?);
     }
 
-    let (kernel_release, cpu_model) = detect_host_identity();
+    let (host_os, kernel_release, cpu_model) = detect_host_identity();
     let generated_unix_s = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -469,7 +544,7 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
     let mut report = SuiteReport {
         schema_version: REPORT_SCHEMA_VERSION,
         generated_unix_s,
-        host_os: std::env::consts::OS.to_owned(),
+        host_os,
         host_arch: std::env::consts::ARCH.to_owned(),
         kernel_release,
         cpu_model,
@@ -625,10 +700,10 @@ async fn run_move_suite(
     initrd_path: &Path,
     sealed_smp: &PresealedSmpInitrd,
 ) -> Result<Vec<BenchmarkCell>> {
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    if !supports_live_move() {
         bail!(
-            "1-to-1 PausedMachine live move (`--suite move`) requires Linux x86-64 KVM \
-             (macOS Hypervisor.framework permits one VM per process)"
+            "1-to-1 PausedMachine live move (`--suite move`) requires Linux x86-64 KVM ({})",
+            live_move_unsupported_reason()
         );
     }
     let smp_cpus: Vec<u32> = cfg.cpus.iter().copied().filter(|&n| n >= 2).collect();
@@ -857,6 +932,7 @@ async fn run_python_boot_suite(cfg: &RunConfig, py_cpio: &Path) -> Result<Vec<Be
             py_cpio.display()
         )
     })?;
+    let live_move = supports_live_move();
     let sealed_py = seal_smp_initrd_file(py_cpio)?;
     let mut cells = Vec::with_capacity(cfg.cpus.len());
 
@@ -907,10 +983,7 @@ async fn run_python_boot_suite(cfg: &RunConfig, py_cpio: &Path) -> Result<Vec<Be
                 smp_accum.add_assign(smp_st);
                 has_smp_stats = true;
             }
-            if cfg!(all(target_os = "linux", target_arch = "x86_64"))
-                && iter + 1 == boot_iters
-                && vcpus >= 2
-            {
+            if live_move && iter + 1 == boot_iters && vcpus >= 2 {
                 last_sb = Some(sb);
             } else {
                 drop(sb);
@@ -926,7 +999,7 @@ async fn run_python_boot_suite(cfg: &RunConfig, py_cpio: &Path) -> Result<Vec<Be
         let mut move_ns = Vec::new();
         let mut size_metrics = None;
 
-        if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        if live_move
             && vcpus >= 2
             && let Some(mut sb) = last_sb.take()
         {
@@ -1019,6 +1092,15 @@ fn make_showcase_builder(
     enable_net: bool,
     cb_counter: Option<Arc<AtomicU64>>,
 ) -> Result<SandboxBuilder> {
+    #[cfg(target_os = "linux")]
+    if !cfg!(feature = "mshv") && Path::new("/dev/mshv").exists() && !Path::new("/dev/kvm").exists()
+    {
+        bail!(
+            "detected `/dev/mshv` without `/dev/kvm`, but this binary was built without `mshv` \
+             support; rebuild with `--features mshv-smp`"
+        );
+    }
+
     let mut builder = if vcpus == 1 {
         match &cfg.up_kernel {
             Some(k) => SandboxBuilder::from_kernel(k).initrd(initrd_path),
@@ -1059,7 +1141,8 @@ fn make_showcase_builder(
     feature = "smp",
     any(
         all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64")
     )
 ))]
 fn capture_smp_port_stats(sb: &AppSandbox) -> Option<SmpPortStats> {
@@ -1070,7 +1153,8 @@ fn capture_smp_port_stats(sb: &AppSandbox) -> Option<SmpPortStats> {
     feature = "smp",
     any(
         all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64")
     )
 )))]
 fn capture_smp_port_stats(_sb: &AppSandbox) -> Option<SmpPortStats> {
@@ -1081,7 +1165,8 @@ fn capture_smp_port_stats(_sb: &AppSandbox) -> Option<SmpPortStats> {
     feature = "smp",
     any(
         all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64")
     )
 ))]
 fn make_smp_builder(
@@ -1104,7 +1189,8 @@ fn make_smp_builder(
     feature = "smp",
     any(
         all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64")
     )
 )))]
 fn make_smp_builder(
@@ -1124,10 +1210,16 @@ fn make_smp_builder(
 }
 
 #[cfg(all(
-    any(feature = "kvm-smp", feature = "hvf-smp"),
+    any(
+        feature = "kvm-smp",
+        feature = "mshv-smp",
+        feature = "hvf-smp",
+        feature = "whp-smp"
+    ),
     any(
         all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64")
     )
 ))]
 fn smp_embedded_builder(sealed_smp: PresealedSmpInitrd, vcpus: u32) -> Result<SandboxBuilder> {
@@ -1138,17 +1230,35 @@ fn smp_embedded_builder(sealed_smp: PresealedSmpInitrd, vcpus: u32) -> Result<Sa
 
 #[cfg(all(
     feature = "smp",
-    not(any(feature = "kvm-smp", feature = "hvf-smp")),
+    not(any(
+        feature = "kvm-smp",
+        feature = "mshv-smp",
+        feature = "hvf-smp",
+        feature = "whp-smp"
+    )),
     target_os = "linux",
     target_arch = "x86_64"
 ))]
 fn smp_embedded_builder(_sealed_smp: PresealedSmpInitrd, vcpus: u32) -> Result<SandboxBuilder> {
-    bail!("{vcpus}-vCPU KVM execution without `--cpl0-kernel <elf>` requires `--features kvm-smp`")
+    if active_linux_hypervisor() == LinuxHypervisorBackend::Mshv {
+        bail!(
+            "{vcpus}-vCPU MSHV execution without `--cpl0-kernel <elf>` requires `--features mshv-smp`"
+        )
+    } else {
+        bail!(
+            "{vcpus}-vCPU KVM execution without `--cpl0-kernel <elf>` requires `--features kvm-smp`"
+        )
+    }
 }
 
 #[cfg(all(
     feature = "smp",
-    not(any(feature = "kvm-smp", feature = "hvf-smp")),
+    not(any(
+        feature = "kvm-smp",
+        feature = "mshv-smp",
+        feature = "hvf-smp",
+        feature = "whp-smp"
+    )),
     target_os = "macos",
     target_arch = "aarch64"
 ))]
@@ -1156,17 +1266,34 @@ fn smp_embedded_builder(_sealed_smp: PresealedSmpInitrd, vcpus: u32) -> Result<S
     bail!("{vcpus}-vCPU HVF execution without `--cpl0-kernel <elf>` requires `--features hvf-smp`")
 }
 
+#[cfg(all(
+    feature = "smp",
+    not(any(
+        feature = "kvm-smp",
+        feature = "mshv-smp",
+        feature = "hvf-smp",
+        feature = "whp-smp"
+    )),
+    target_os = "windows",
+    target_arch = "x86_64"
+))]
+fn smp_embedded_builder(_sealed_smp: PresealedSmpInitrd, vcpus: u32) -> Result<SandboxBuilder> {
+    bail!("{vcpus}-vCPU WHP execution without `--cpl0-kernel <elf>` requires `--features whp-smp`")
+}
+
 #[cfg(not(all(
     feature = "smp",
     any(
         all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64")
     )
 )))]
 fn smp_embedded_builder(vcpus: u32) -> Result<SandboxBuilder> {
     bail!(
-        "{vcpus}-vCPU SMP execution requires `--features kvm-smp` on Linux x86-64 or \
-         `--features hvf-smp` on macOS Apple Silicon (or `--features smp --cpl0-kernel <elf>`)"
+        "{vcpus}-vCPU SMP execution requires `--features kvm-smp` (Linux KVM), \
+         `--features mshv-smp` (Linux MSHV), `--features hvf-smp` (macOS Apple Silicon), \
+         or `--features whp-smp` (Windows x86-64)"
     )
 }
 
@@ -1273,9 +1400,78 @@ impl UdpEchoPeer {
 impl Drop for UdpEchoPeer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Ok(poke) = UdpSocket::bind(("127.0.0.1", 0)) {
+            let _ = poke.send_to(b"\0", ("127.0.0.1", self.port));
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+}
+
+/// Decode a 48-byte `CPUID` (`0x8000_0002..=0x8000_0004`) processor brand string.
+pub fn decode_cpuid_brand_bytes(raw: &[u8; 48]) -> Option<String> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let text = std::str::from_utf8(&raw[..end]).ok()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn x86_64_cpuid_brand_string() -> Option<String> {
+    let max_ext = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+    if max_ext < 0x8000_0004 {
+        return None;
+    }
+    let mut raw = [0u8; 48];
+    for (idx, leaf) in (0x8000_0002u32..=0x8000_0004).enumerate() {
+        let r = core::arch::x86_64::__cpuid(leaf);
+        let base = idx * 16;
+        raw[base..base + 4].copy_from_slice(&r.eax.to_le_bytes());
+        raw[base + 4..base + 8].copy_from_slice(&r.ebx.to_le_bytes());
+        raw[base + 8..base + 12].copy_from_slice(&r.ecx.to_le_bytes());
+        raw[base + 12..base + 16].copy_from_slice(&r.edx.to_le_bytes());
+    }
+    decode_cpuid_brand_bytes(&raw)
+}
+
+#[cfg(all(not(target_arch = "x86_64"), any(windows, target_os = "linux")))]
+fn x86_64_cpuid_brand_string() -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+fn windows_os_release() -> Option<String> {
+    #[repr(C)]
+    struct RtlOsVersionInfoW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(lp_version_information: *mut RtlOsVersionInfoW) -> i32;
+    }
+
+    let mut info = RtlOsVersionInfoW {
+        dw_os_version_info_size: core::mem::size_of::<RtlOsVersionInfoW>() as u32,
+        dw_major_version: 0,
+        dw_minor_version: 0,
+        dw_build_number: 0,
+        dw_platform_id: 0,
+        sz_csd_version: [0u16; 128],
+    };
+    let status = unsafe { RtlGetVersion(&raw mut info) };
+    if status == 0 && info.dw_major_version > 0 {
+        Some(format!(
+            "Windows {}.{}.{}",
+            info.dw_major_version, info.dw_minor_version, info.dw_build_number
+        ))
+    } else {
+        None
     }
 }
 
@@ -1315,7 +1511,7 @@ fn macos_sysctl_string(name: &std::ffi::CStr) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-fn detect_host_identity() -> (String, String) {
+fn detect_host_identity() -> (String, String, String) {
     #[cfg(target_os = "macos")]
     {
         let kernel = macos_sysctl_string(c"kern.osrelease")
@@ -1323,15 +1519,32 @@ fn detect_host_identity() -> (String, String) {
             .unwrap_or_else(|| std::env::consts::OS.to_owned());
         let cpu = macos_sysctl_string(c"machdep.cpu.brand_string")
             .unwrap_or_else(|| std::env::consts::ARCH.to_owned());
-        (kernel, cpu)
+        (std::env::consts::OS.to_owned(), kernel, cpu)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
+        let kernel = windows_os_release().unwrap_or_else(|| std::env::consts::OS.to_owned());
+        let cpu = x86_64_cpuid_brand_string()
+            .or_else(|| {
+                std::env::var("PROCESSOR_IDENTIFIER")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| std::env::consts::ARCH.to_owned());
+        ("windows (whp)".to_owned(), kernel, cpu)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let host_os = match active_linux_hypervisor() {
+            LinuxHypervisorBackend::Kvm => "linux (kvm)".to_owned(),
+            LinuxHypervisorBackend::Mshv => "linux (mshv)".to_owned(),
+        };
         let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
             .map(|s| s.trim().to_owned())
             .unwrap_or_else(|_| std::env::consts::OS.to_owned());
-
         let cpu = std::fs::read_to_string("/proc/cpuinfo")
             .ok()
             .and_then(|info| {
@@ -1340,9 +1553,19 @@ fn detect_host_identity() -> (String, String) {
                     .and_then(|l| l.split_once(':'))
                     .map(|(_, v)| v.trim().to_owned())
             })
+            .or_else(x86_64_cpuid_brand_string)
             .unwrap_or_else(|| std::env::consts::ARCH.to_owned());
 
-        (kernel, cpu)
+        (host_os, kernel, cpu)
+    }
+
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    {
+        (
+            std::env::consts::OS.to_owned(),
+            std::env::consts::OS.to_owned(),
+            std::env::consts::ARCH.to_owned(),
+        )
     }
 }
 
@@ -1376,7 +1599,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_host_identity_queries_darwin_release_and_cpu_brand() {
-        let (kernel, cpu) = detect_host_identity();
+        let (host_os, kernel, cpu) = detect_host_identity();
+        assert_eq!(host_os, "macos");
         assert!(
             kernel.starts_with("Darwin "),
             "unexpected kernel={kernel:?}"
@@ -1385,6 +1609,43 @@ mod tests {
             !cpu.is_empty() && cpu != "aarch64",
             "unexpected cpu={cpu:?}"
         );
+    }
+
+    #[test]
+    fn classifies_linux_kvm_vs_mshv_and_decodes_cpuid_brand() {
+        assert_eq!(
+            classify_linux_hypervisor(true, false, false),
+            LinuxHypervisorBackend::Kvm
+        );
+        assert_eq!(
+            classify_linux_hypervisor(true, false, true),
+            LinuxHypervisorBackend::Kvm
+        );
+        assert_eq!(
+            classify_linux_hypervisor(false, true, true),
+            LinuxHypervisorBackend::Mshv
+        );
+        assert_eq!(
+            classify_linux_hypervisor(false, true, false),
+            LinuxHypervisorBackend::Mshv
+        );
+        assert_eq!(
+            classify_linux_hypervisor(false, false, true),
+            LinuxHypervisorBackend::Mshv
+        );
+        assert_eq!(
+            classify_linux_hypervisor(false, false, false),
+            LinuxHypervisorBackend::Kvm
+        );
+
+        let mut raw = [0u8; 48];
+        let sample = b"  INTEL(R) XEON(R) PLATINUM 8573C  ";
+        raw[..sample.len()].copy_from_slice(sample);
+        assert_eq!(
+            decode_cpuid_brand_bytes(&raw).as_deref(),
+            Some("INTEL(R) XEON(R) PLATINUM 8573C")
+        );
+        assert_eq!(decode_cpuid_brand_bytes(&[0u8; 48]), None);
     }
 
     #[test]

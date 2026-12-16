@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Zero-intrusion Linux KVM hardware-exit telemetry (`/proc/self/fd` + `KVM_GET_STATS_FD`),
-//! `getrusage(RUSAGE_SELF)` host CPU accounting, latency distribution summaries, and
+//! cross-platform host process CPU & RSS accounting (`getrusage` on Unix; `GetProcessTimes` +
+//! `K32GetProcessMemoryInfo` on Windows), latency distribution summaries, and
 //! `PausedMachine` sparse serialization size metrics.
 
 use std::collections::BTreeMap;
@@ -61,7 +62,58 @@ fn percentile_sorted(sorted: &[u64], pct: usize) -> u64 {
     sorted[rank.min(n - 1)]
 }
 
-/// Snapshot of host process CPU usage from `getrusage(RUSAGE_SELF)`.
+/// Convert a Win32 `FILETIME` (`100 ns` ticks split across `low` and `high`) to milliseconds.
+#[inline]
+pub fn filetime_100ns_to_ms(low: u32, high: u32) -> f64 {
+    let ticks_100ns = (u64::from(high) << 32) | u64::from(low);
+    (ticks_100ns as f64) / 10_000.0
+}
+
+#[cfg(windows)]
+mod win32_proc {
+    use core::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct FileTime {
+        pub dw_low_date_time: u32,
+        pub dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct ProcessMemoryCounters {
+        pub cb: u32,
+        pub page_fault_count: u32,
+        pub peak_working_set_size: usize,
+        pub working_set_size: usize,
+        pub quota_peak_paged_pool_usage: usize,
+        pub quota_paged_pool_usage: usize,
+        pub quota_peak_non_paged_pool_usage: usize,
+        pub quota_non_paged_pool_usage: usize,
+        pub pagefile_usage: usize,
+        pub peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub(super) fn GetCurrentProcess() -> *mut c_void;
+        pub(super) fn GetProcessTimes(
+            h_process: *mut c_void,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+        pub(super) fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+}
+
+/// Snapshot of host process CPU and peak resident memory usage.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProcessCpuSample {
     pub user_cpu_ms: f64,
@@ -70,7 +122,7 @@ pub struct ProcessCpuSample {
 }
 
 impl ProcessCpuSample {
-    /// Sample current process `ru_utime`, `ru_stime`, and `ru_maxrss`.
+    /// Sample current process user CPU, kernel CPU, and peak resident set size.
     pub fn capture() -> Self {
         #[cfg(unix)]
         {
@@ -90,6 +142,50 @@ impl ProcessCpuSample {
                     user_cpu_ms,
                     sys_cpu_ms,
                     max_rss_kb,
+                };
+            }
+        }
+        #[cfg(windows)]
+        {
+            let proc_handle = unsafe { win32_proc::GetCurrentProcess() };
+            let mut creation = win32_proc::FileTime::default();
+            let mut exit = win32_proc::FileTime::default();
+            let mut kernel = win32_proc::FileTime::default();
+            let mut user = win32_proc::FileTime::default();
+            let times_ok = unsafe {
+                win32_proc::GetProcessTimes(
+                    proc_handle,
+                    &raw mut creation,
+                    &raw mut exit,
+                    &raw mut kernel,
+                    &raw mut user,
+                )
+            };
+
+            let mut mem = win32_proc::ProcessMemoryCounters {
+                cb: core::mem::size_of::<win32_proc::ProcessMemoryCounters>() as u32,
+                ..Default::default()
+            };
+            let mem_ok =
+                unsafe { win32_proc::K32GetProcessMemoryInfo(proc_handle, &raw mut mem, mem.cb) };
+
+            if times_ok != 0 || mem_ok != 0 {
+                return Self {
+                    user_cpu_ms: if times_ok != 0 {
+                        filetime_100ns_to_ms(user.dw_low_date_time, user.dw_high_date_time)
+                    } else {
+                        0.0
+                    },
+                    sys_cpu_ms: if times_ok != 0 {
+                        filetime_100ns_to_ms(kernel.dw_low_date_time, kernel.dw_high_date_time)
+                    } else {
+                        0.0
+                    },
+                    max_rss_kb: if mem_ok != 0 {
+                        (mem.peak_working_set_size as u64) / 1024
+                    } else {
+                        0
+                    },
                 };
             }
         }
@@ -744,5 +840,17 @@ mod tests {
         assert_eq!(pm.dense_ram_bytes, 24 * 1024 * 1024);
         assert!(pm.compression_ratio > 10.0);
         assert!(pm.savings_pct > 90.0);
+    }
+
+    #[test]
+    fn converts_win32_filetime_100ns_ticks_to_milliseconds() {
+        // 10_000 ticks of 100 ns == 1.0 ms; verify 64-bit high/low word composition too.
+        assert!((filetime_100ns_to_ms(10_000, 0) - 1.0).abs() < 1e-9);
+        assert!((filetime_100ns_to_ms(25_000_000, 0) - 2_500.0).abs() < 1e-9);
+        let expected_high_ms = ((1u64 << 32) as f64) / 10_000.0 + 0.5;
+        assert!((filetime_100ns_to_ms(5_000, 1) - expected_high_ms).abs() < 1e-6);
+
+        let sample = ProcessCpuSample::capture();
+        assert!(sample.max_rss_kb > 0);
     }
 }

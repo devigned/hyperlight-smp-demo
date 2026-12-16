@@ -12,7 +12,7 @@ use hyperlight_smp_demo::runner::{RunConfig, SuiteSelector, parse_cpu_list, run_
 #[command(
     name = "hyperlight-smp-demo",
     version,
-    about = "Linux KVM and macOS Hypervisor.framework multi-vCPU showcase and benchmark suite for Hyperlight + Unikraft"
+    about = "Cross-hypervisor (Linux KVM/MSHV, macOS HVF, Windows WHP) multi-vCPU showcase and benchmark suite for Hyperlight + Unikraft"
 )]
 struct Cli {
     /// Benchmark suite(s), comma-separated: all|compute|skew|pipeline|hostio|net|move|idle-step|python-boot

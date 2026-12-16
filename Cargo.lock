@@ -710,7 +710,7 @@ dependencies = [
 [[package]]
 name = "hyperlight-common"
 version = "0.20.0"
-source = "git+https://github.com/devigned/hyperlight.git?rev=6da2704a6407c4c570dc841f6a86565428460711#6da2704a6407c4c570dc841f6a86565428460711"
+source = "git+https://github.com/devigned/hyperlight.git?rev=d92f78fb72601845dc3aa4c9e1397c9db28186cb#d92f78fb72601845dc3aa4c9e1397c9db28186cb"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -730,7 +730,7 @@ dependencies = [
 [[package]]
 name = "hyperlight-host"
 version = "0.20.0"
-source = "git+https://github.com/devigned/hyperlight.git?rev=6da2704a6407c4c570dc841f6a86565428460711#6da2704a6407c4c570dc841f6a86565428460711"
+source = "git+https://github.com/devigned/hyperlight.git?rev=d92f78fb72601845dc3aa4c9e1397c9db28186cb#d92f78fb72601845dc3aa4c9e1397c9db28186cb"
 dependencies = [
  "anyhow",
  "bindgen",
@@ -790,7 +790,7 @@ dependencies = [
 [[package]]
 name = "hyperlight-unikraft"
 version = "0.22.0"
-source = "git+https://github.com/devigned/hyperlight-unikraft.git?rev=3ca7790e532e530979e037b25bbd3d4422223058#3ca7790e532e530979e037b25bbd3d4422223058"
+source = "git+https://github.com/devigned/hyperlight-unikraft.git?rev=80d3a587a087f125b1a67605a4a88eb1144f5090#80d3a587a087f125b1a67605a4a88eb1144f5090"
 dependencies = [
  "anyhow",
  "cap-fs-ext",
