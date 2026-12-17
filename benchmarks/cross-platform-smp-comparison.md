@@ -1,7 +1,9 @@
 # Cross-Platform Multi-vCPU Hypervisor Comparison: KVM, MSHV, WHP, & HVF
 
 Side-by-side multi-vCPU performance, exit telemetry, and cold-boot comparison
-across all four Hyperlight + Unikraft SMP backends (`1, 2, 4, 8` vCPUs):
+across all four Hyperlight + Unikraft SMP backends (`1, 2, 4, 8` vCPUs),
+measured at `devigned/hyperlight-unikraft` `2dd16d4c`, `devigned/hyperlight`
+`9641ab77`, and `devigned/unikraft` `b907244a`:
 
 - **Linux `x86_64` KVM:** [`benchmarks/kvm-smp-report.md`](kvm-smp-report.md)
 - **Linux `x86_64` MSHV:** [`benchmarks/mshv-smp-report.md`](mshv-smp-report.md)
@@ -13,10 +15,12 @@ across all four Hyperlight + Unikraft SMP backends (`1, 2, 4, 8` vCPUs):
 All three `x86_64` hypervisors (`Linux KVM`, `Linux MSHV`, and `Windows WHP`)
 were measured on the exact same cloud hardware SKU (`Azure Standard_D8ds_v5`,
 `4` physical cores / `8` SMT hardware threads, `INTEL(R) XEON(R) PLATINUM
-8573C`), executing the identical Unikraft SMP `elfloader` and static-PIE
-`x86_64` guest machine code. `macOS HVF` was measured natively on `Apple M1 Max`
-(`10` physical cores: `8` performance + `2` efficiency, no SMT) executing the
-`aarch64` build of the same `#![no_std]` guest source.
+8573C`), executing the identical Unikraft SMP `elfloader` (`0d12f4be…`,
+`1,019,672` B) and static-PIE `x86_64` guest machine code (`3dfcaad4…`,
+`51,344` B). `macOS HVF` was measured natively on `Apple M1 Max` (`10` physical
+cores: `8` performance + `2` efficiency, no SMT) executing the `aarch64` build
+of the same `#![no_std]` guest source (`f1ca8500…`, `50,200` B) on `elfloader`
+`615087ed…` (`1,202,136` B).
 
 | Dimension | Linux `x86_64` KVM | Linux `x86_64` MSHV | Windows `x86_64` WHP | macOS `aarch64` HVF |
 |---|---|---|---|---|
@@ -26,9 +30,9 @@ were measured on the exact same cloud hardware SKU (`Azure Standard_D8ds_v5`,
 | **Guest Syscall ABI** | CPL0 `syscall` (`MSR_LSTAR`) | CPL0 `syscall` (`MSR_LSTAR`) | CPL0 `syscall` (`MSR_LSTAR`) | EL1 `svc #0` (`VBAR_EL1`) |
 | **Guest CPU ID / Timer** | `RDTSCP` (`MSR_TSC_AUX`) / `RDTSC` | `RDTSCP` (`MSR_TSC_AUX`) / `RDTSC` | `RDTSCP` (`MSR_TSC_AUX`) / `RDTSC` | `TPIDRRO_EL0` / `CNTVCT_EL0` |
 | **Cross-vCPU Wake / IPI** | Split-irqchip MSI (`KVM_SIGNAL_MSI`) | In-HV LAPIC (`InterruptRequest`) | Emulated xAPIC (`WHvRequestInterrupt`) | Software SGI + `hv_vcpu_exit` |
-| **TLB Shootdown Path** | Batched xAPIC IPI (`defer[512]`) | Batched xAPIC IPI (`defer[512]`) | Batched xAPIC IPI (`defer[512]`) | Hardware `tlbi vmalle1is` (`0` IPIs) |
-| **Sealed Initrd Backing** | `SealedKvmSmpInitrd` (`memfd`) | `SealedMshvSmpInitrd` (`user_mem`) | `SealedWhpSmpInitrd` (surrogate view) | `SealedHvfSmpInitrd` (`hv_vm_map`) |
-| **2-VM `PausedMachine` Move** | Supported (`23.24–27.60 ms` p50) | Not supported (`--suite move` refused) | Not supported (`--suite move` refused) | Not supported (`1` VM/process limit) |
+| **TLB Shootdown Path** | Local-owner elision + batched xAPIC IPI (`defer[512]`) | Local-owner elision + batched xAPIC IPI (`defer[512]`) | Local-owner elision + batched xAPIC IPI (`defer[512]`) | Local-owner elision + `tlbi vmalle1is` (`0` IPIs) |
+| **Sealed Initrd Backing** | `SealedKvmSmpInitrd` (`2 MiB` THP + `KVM_PRE_FAULT_MEMORY`) | `SealedMshvSmpInitrd` (`mshv_user_mem_region`) | `SealedWhpSmpInitrd` (surrogate view + `WHvAdviseGpaRange`) | `SealedHvfSmpInitrd` (`2 MiB`-aligned `hv_vm_map`) |
+| **2-VM `PausedMachine` Move** | Supported (`24.685–26.975 ms` p50) | Not supported (`--suite move` refused) | Not supported (`--suite move` refused) | Not supported (`1` VM/process limit) |
 | **Output Digest Parity** | `28/28` exact match (`0` `-EIO`) | `28/28` exact match (`0` `-EIO`) | `28/28` exact match (`0` `-EIO`) | `28/28` exact match (`0` `-EIO`) |
 
 ---
@@ -36,66 +40,75 @@ were measured on the exact same cloud hardware SKU (`Azure Standard_D8ds_v5`,
 ## 2. Key Architectural Findings
 
 1. **Identical Silicon Compute Parity (`compute` & `skew`):** On `1, 2, 4` vCPUs
-   (one thread per physical Xeon core), Linux KVM (`97.065 / 49.965 / 25.483 ms`,
-   `3.79x` at `4`v) and Linux MSHV (`96.257 / 49.668 / 25.361 ms`, `3.80x` at
+   (one thread per physical Xeon core), Linux KVM (`99.875 / 51.915 / 26.202 ms`,
+   `3.82x` at `4`v) and Linux MSHV (`99.381 / 51.434 / 26.254 ms`, `3.78x` at
    `4`v) execute within `<1%` of each other. Stepping from `4` to `8` vCPUs
    schedules two vCPUs per physical core across SMT siblings, lifting scaling to
-   `5.81x` (`2,582.72 Mops/s`) on KVM and `5.48x` (`2,448.30 Mops/s`) on MSHV,
-   and `6.47x` / `6.44x` on `skew`. Windows WHP tracks within `2–3%` at `1` vCPU
-   (`99.071 ms` on `compute`, `213.618 ms` on `skew`) and reaches `3.13x` (`4`v)
-   / `3.79x` (`8`v) on `compute` and `3.19x` (`4`v) / `5.56x` (`8`v, `2,422.20
-   Mops/s`) on `skew` under Hyper-V root/child VP scheduling. `Apple M1 Max`
-   (`8` dedicated performance cores) scales to `6.14x` (`compute`) and `6.98x`
-   (`skew`). Cooperative work stealing balances `skew` to `50% / 26% / 13%`
-   hottest-vCPU share on KVM, MSHV, and HVF (`50% / 26% / 14%` on WHP).
-2. **Hardware Broadcast vs. IPI Shootdowns (`pipeline`):** `vfork` + `execve` +
-   process exit tears down temporary address spaces across waves. `aarch64` HVF
-   invalidates TLBs in hardware via `tlbi vmalle1is` without cross-vCPU IPIs
-   (`SendIpi = 484 / 528 / 4,751`; p50 `18.025 / 50.160 / 111.214 ms` at
-   `2 / 4 / 8`v). On `x86_64`, batched page-table shootdowns (`defer[512]`) plus
-   WHP SLAT pre-population keep Linux KVM (`51.336 / 92.378 / 133.857 ms`),
-   Linux MSHV (`51.448 / 81.894 / 146.617 ms`), and Windows WHP (`90.983 /
-   100.789 / 154.874 ms`) within `1.06x–1.16x` of each other at `8` vCPUs.
-3. **Host Filesystem & Socket Paths (`hostio` & `net`):** Inline virtqueue
-   servicing holds `hostio` to `16` `Host Steps` on every platform. Linux KVM
-   (`4.420 ms` p50, `14,555.44 ops/s`, `227.43 MiB/s`, `1.30x` at `4`v), Linux
-   MSHV (`7.852 ms` p50, `7,759.30 ops/s`, `121.24 MiB/s`, `1.14x` at `4`v), and
-   macOS HVF (`2.236 ms` p50 at `4`v, `21,272.25 ops/s` / `332.38 MiB/s` at `2`v)
-   scale above `1` vCPU, whereas Windows WHP (`23.635–39.789 ms` p50,
-   `2,718.36–1,443.16 ops/s`) reflects per-file Win32/NTFS open/stat/read
-   latency across `64` hostfs operations per iteration. On `net` (`1,024` B UDP
-   echo), macOS HVF (`4.315 ms`, `13,781.87 dgrams/s`, `2.07x` at `8`v) and
-   Linux MSHV (`11.425 ms`, `5,355.58 dgrams/s`, `1.05x` at `8`v) scale
-   positively with vCPU count, Linux KVM peaks at `8,831.74 dgrams/s` (`1`v) /
-   `7,790.72 dgrams/s` (`8`v), and Windows WHP sustains `2,567.00 dgrams/s`
-   (`1`v) / `1,789.61 dgrams/s` (`8`v).
+   `5.83x` (`2,516.47 Mops/s`) on KVM and `5.69x` (`2,473.07 Mops/s`) on MSHV,
+   and `6.48x` / `6.47x` on `skew`. Windows WHP matches `1`-vCPU compute within
+   `2.4%` (`97.503 ms` on `compute`, `212.369 ms` on `skew`) and reaches `3.17x`
+   (`4`v) / `4.87x` (`8`v, `2,125.35 Mops/s`) on `compute` and `3.19x` (`4`v) /
+   `5.27x` (`8`v, `2,330.77 Mops/s`) on `skew` under Hyper-V root/child VP
+   scheduling. `Apple M1 Max` (`8` dedicated performance cores) scales to
+   `6.32x` (`3,044.01 Mops/s` on `compute`) and `6.96x` (`3,361.72 Mops/s` on
+   `skew`). Cooperative work stealing plus `4 µs` pre-`ParkVcpu` spinning
+   balances `skew` to `50% / 26% / 13%` hottest-vCPU work share across all four
+   hypervisors.
+2. **Hardware Broadcast, Shared `ramfs` Frames, & Shootdown Elision (`pipeline`):**
+   `vfork` + `execve` + process exit maps ELF segments and tears down temporary
+   address spaces across waves. Shared read-only `ramfs` frame caching
+   (`mmap_roshare`), local-owner `ukplat_smp_sync()` elision, and batched PFN
+   shootdowns (`defer[512]`) cut `SendIpi` exits `-18.5%` to `-43.0%` across all
+   four hypervisors relative to the prior revision. `aarch64` HVF invalidates
+   cross-CPU TLBs in hardware via `tlbi vmalle1is` without IPIs (`SendIpi = 276
+   / 411 / 3,874`; p50 `16.847 / 48.564 / 109.272 ms` at `2 / 4 / 8`v), while
+   all three `x86_64` backends converge closely at `4` and `8` vCPUs: Linux KVM
+   (`49.135 / 91.515 / 147.726 ms`), Linux MSHV (`53.117 / 100.578 /
+   153.127 ms`), and Windows WHP (`78.568 / 87.897 / 153.105 ms`).
+3. **Inline `hostfs` & Unpinned SMP `hostsock` Scaling (`hostio` & `net`):**
+   Inline virtqueue servicing holds `hostio` to `16` `Host Steps` on every
+   platform: macOS HVF reaches `2.065 ms` p50 (`30,853.52 ops/s`, `482.09 MiB/s`,
+   `2.01x` at `4`v), Linux KVM reaches `4.687 ms` p50 (`13,501.80 ops/s`,
+   `210.97 MiB/s`, `1.23x` at `4`v), Linux MSHV reaches `8.905 ms` p50
+   (`6,953.55 ops/s`, `108.65 MiB/s`, `1.04x` at `4`v), and Windows WHP records
+   `22.778–40.220 ms` p50 (`2,752.11–1,496.33 ops/s`) across Win32/NTFS file
+   opens and reads. On `net` (`1,024` B UDP echo), routing SMP `hostsock` sends
+   through each vCPU's synchronous G2H lane with persistent datagram `POLLOUT`
+   and optimistic fast-path `net_recvfrom` collapses `2, 4, 8`-vCPU `Host Steps`
+   to `16` on KVM, MSHV, and WHP (`167 / 32 / 16` on HVF) and delivers
+   **positive multi-vCPU UDP scaling on every hypervisor**: `21,196.59 dgrams/s`
+   (`1.81x` at `4`v) on Linux KVM, `15,358.60 dgrams/s` (`2.07x` at `4`v) on
+   Linux MSHV, `13,891.28 dgrams/s` (`2.37x` at `8`v) on macOS HVF, and
+   `5,573.07 dgrams/s` (`1.58x` at `4`v) on Windows WHP.
 4. **Quiescent Step Cost & Dormant-AP Elision (`idle-step`):** Every backend
    records `8` `VM Exits` across `8` quiescent steps (`1.0` exit/step) and
-   elides `8 / 24 / 56` `Dormant AP Epochs` at `2 / 4 / 8` vCPUs, isolating raw
-   single-VP hypervisor round-trip latency: `0.010–0.023 ms` (HVF),
-   `0.023–0.042 ms` (KVM), `0.041–0.057 ms` (MSHV), and `0.066–0.107 ms` (WHP).
-5. **Cold Partition Startup & SLAT Pre-Population (`idle-step` & `python-boot`):**
-   On identical Xeon hardware, **Linux MSHV creates multi-vCPU partitions
-   `1.97x–2.14x` faster than Linux KVM** (`10.38–13.27 ms` vs. `22.21–26.08 ms`
-   on `idle-step`) and **cold-boots `68.1 MiB` SMP CPython `1.16x–1.20x` faster
-   than Linux KVM** (`257.26–267.14 ms` vs. `308.35–309.29 ms`) because MSHV
-   pins and populates SLAT translations upfront during `mshv_user_mem_region`
-   setup rather than taking `~5,400` demand EPT faults per cold boot (`~27,000`
-   `pf_fixed` across `5` boots) during guest execution. On **Windows WHP**,
-   lazy on-demand surrogate spawning (`DEFAULT_INITIAL_SURROGATES = 0`),
-   `WHvAdviseGpaRange(WHvAdviseGpaRangeCodePopulate)` SLAT pre-population
-   (eliminating `~45,000` 4 KiB `vid.sys` first-touch SLAT faults), and buffered
-   CPIO metadata caching bring `68.1 MiB` CPython cold boot to `288.45 ms` (`1`v)
-   and `336.83–354.67 ms` (`2, 4, 8`v) — within **`1.09x–1.17x`** of Linux KVM
-   on the same Xeon silicon — and native VM cold startup (`idle-step`) to
-   `67.03–74.11 ms`.
+   elides `8 / 24 / 56` `Dormant AP Epochs` at `2 / 4 / 8` vCPUs (with zero
+   pre-`ParkVcpu` spin when `schedcoop_busy_cpus == 0`), isolating raw single-VP
+   hypervisor round-trip latency: `0.009–0.022 ms` (HVF), `0.023–0.043 ms`
+   (KVM), `0.041–0.058 ms` (MSHV), and `0.076–0.114 ms` (WHP).
+5. **Cold Partition Startup & Stage-2 / SLAT Pre-Population (`idle-step` & `python-boot`):**
+   On identical Xeon silicon, staging `SealedKvmSmpInitrd` in `2 MiB` THPs and
+   invoking `KVM_PRE_FAULT_MEMORY` cuts KVM `2, 4, 8`-vCPU `python-boot`
+   `pf_fixed` Stage-2 EPT faults `-70.6%` to `-81.4%` (`~1,003–1,591` faults per
+   cold boot, `5,015–7,955` across `5` boots), bringing **Linux KVM (`286.96–
+   302.14 ms`) within `1.05x–1.07x` of Linux MSHV (`273.87–282.29 ms`)** on
+   `68.1 MiB` SMP CPython cold boot while trading upfront pre-fault setup on
+   minimal `idle-step` VM creation (`26.75–42.94 ms` on KVM vs. `11.23–14.80 ms`
+   on MSHV, `2.38x–2.90x`). On **Windows WHP**, lazy surrogate spawning
+   (`DEFAULT_INITIAL_SURROGATES = 0`), `WHvAdviseGpaRange(WHvAdviseGpaRangeCodePopulate)`
+   SLAT pre-population, and buffered CPIO metadata caching hold `68.1 MiB`
+   CPython cold boot to `289.04 ms` (`1`v) and `342.38–350.32 ms` (`2, 4, 8`v) —
+   within **`1.12x–1.19x`** of Linux KVM — and native `idle-step` startup to
+   `65.44–72.42 ms`. `macOS HVF` cold-boots native SMP VMs in `2.55–6.00 ms` and
+   `70.3 MiB` `arm64` CPython in `108.05–129.38 ms`.
 6. **Type-2 vs. Type-1 Host CPU Accounting:** On Linux (`KVM`, `MSHV`) and macOS
    (`HVF`), `getrusage(RUSAGE_SELF)` bills guest vCPU execution to the host
-   process (`~100%` per active vCPU, up to `669%–770%` at `8`v). Under Windows
+   process (`~100%` per active vCPU, `693.4%–770.9%` across `8`-vCPU `compute`,
+   `skew`, and `pipeline`). Under Windows
    Hyper-V (`WHP`), `GetProcessTimes` counts `15.625 ms` root-partition ticks
    and excludes uninterrupted child-partition VP time inside `HvCallDispatchVp`,
-   measuring pure root-partition host/I/O work (`0.0–7.4%` on `compute`, vs.
-   `49.8–114.5%` on `hostio`).
+   measuring pure root-partition host/I/O work (`0.0–19.2%` on `compute`, vs.
+   `50.4–114.2%` on `hostio`).
 
 ---
 
@@ -105,106 +118,106 @@ were measured on the exact same cloud hardware SKU (`Azure Standard_D8ds_v5`,
 
 | Suite | vCPUs | Linux KVM (`x86_64`) | Linux MSHV (`x86_64`) | Windows WHP (`x86_64`) | macOS HVF (`aarch64`) | Verified Digest |
 |---|---:|---:|---:|---:|---:|---|
-| `compute` | 1 | 97.065 (1.00x) | 96.257 (1.00x) | 99.071 (1.00x) | 90.162 (1.00x) | `0xefde3c691f226b7d` |
-| `compute` | 2 | 49.965 (1.94x) | 49.668 (1.94x) | 59.151 (1.69x) | 47.578 (1.90x) | `0xefde3c691f226b7d` |
-| `compute` | 4 | 25.483 (3.79x) | 25.361 (3.80x) | 30.723 (3.13x) | 24.368 (3.71x) | `0xefde3c691f226b7d` |
-| `compute` | 8 | 16.614 (5.81x) | 17.019 (5.48x) | 22.042 (3.79x) | 14.375 (6.14x) | `0xefde3c691f226b7d` |
-| `skew` | 1 | 209.380 (1.00x) | 208.301 (1.00x) | 213.618 (1.00x) | 195.453 (1.00x) | `0x6af822981da6d9f6` |
-| `skew` | 2 | 110.403 (1.90x) | 109.646 (1.90x) | 127.916 (1.63x) | 104.653 (1.87x) | `0x6af822981da6d9f6` |
-| `skew` | 4 | 56.458 (3.71x) | 56.480 (3.69x) | 66.471 (3.19x) | 53.912 (3.62x) | `0x6af822981da6d9f6` |
-| `skew` | 8 | 32.133 (6.47x) | 32.341 (6.44x) | 37.779 (5.56x) | 27.772 (6.98x) | `0x6af822981da6d9f6` |
-| `pipeline` | 1 | 13.953 (1.00x) | 14.030 (1.00x) | 14.653 (1.00x) | 10.105 (1.00x) | `0x80805fbe82324911` |
-| `pipeline` | 2 | 51.336 (0.27x) | 51.448 (0.27x) | 90.983 (0.16x) | 18.025 (0.56x) | `0x80805fbe82324911` |
-| `pipeline` | 4 | 92.378 (0.15x) | 81.894 (0.17x) | 100.789 (0.15x) | 50.160 (0.21x) | `0x80805fbe82324911` |
-| `pipeline` | 8 | 133.857 (0.10x) | 146.617 (0.10x) | 154.874 (0.09x) | 111.214 (0.09x) | `0x80805fbe82324911` |
-| `hostio` | 1 | 5.719 (1.00x) | 9.386 (1.00x) | 23.635 (1.00x) | 4.216 (1.00x) | `0x53e7bd1dbb0a6f49` |
-| `hostio` | 2 | 5.289 (1.08x) | 9.114 (1.04x) | 25.297 (0.93x) | 2.724 (1.44x) | `0x53e7bd1dbb0a6f49` |
-| `hostio` | 4 | 4.420 (1.30x) | 7.852 (1.14x) | 32.738 (0.71x) | 2.236 (1.22x) | `0x53e7bd1dbb0a6f49` |
-| `hostio` | 8 | 8.834 (0.65x) | 10.638 (0.79x) | 39.789 (0.53x) | 5.445 (0.83x) | `0x53e7bd1dbb0a6f49` |
-| `net` | 1 | 7.228 (1.00x) | 12.473 (1.00x) | 25.079 (1.00x) | 9.057 (1.00x) | `0x6d323ed640f25384` |
-| `net` | 2 | 10.317 (0.69x) | 23.025 (0.54x) | 46.412 (0.47x) | 7.196 (1.29x) | `0x6d323ed640f25384` |
-| `net` | 4 | 9.315 (0.76x) | 13.184 (0.89x) | 44.130 (0.56x) | 5.743 (1.63x) | `0x6d323ed640f25384` |
-| `net` | 8 | 8.146 (0.88x) | 11.425 (1.05x) | 33.372 (0.70x) | 4.315 (2.07x) | `0x6d323ed640f25384` |
-| `idle-step` | 1 | 0.023 (1.00x) | 0.041 (1.00x) | 0.096 (1.00x) | 0.010 (1.00x) | `0x600d5afecafe0001` |
-| `idle-step` | 2 | 0.040 (0.58x) | 0.055 (0.75x) | 0.107 (0.84x) | 0.018 (0.53x) | `0x600d5afecafe0001` |
-| `idle-step` | 4 | 0.040 (0.58x) | 0.056 (0.75x) | 0.066 (1.44x) | 0.021 (0.37x) | `0x600d5afecafe0001` |
-| `idle-step` | 8 | 0.042 (0.51x) | 0.057 (0.72x) | 0.068 (1.42x) | 0.023 (0.44x) | `0x600d5afecafe0001` |
-| `python-boot` | 1 | 245.553 (1.00x) | 231.954 (1.00x) | 288.452 (1.00x) | 115.251 (1.00x) | `0x000000000000006e` |
-| `python-boot` | 2 | 308.349 (0.80x) | 257.259 (0.90x) | 336.835 (0.90x) | 129.200 (0.87x) | `0x000000000000006e` |
-| `python-boot` | 4 | 308.953 (0.80x) | 258.435 (0.90x) | 339.493 (0.89x) | 130.145 (0.87x) | `0x000000000000006e` |
-| `python-boot` | 8 | 309.291 (0.79x) | 267.143 (0.87x) | 354.666 (0.83x) | 133.516 (0.85x) | `0x000000000000006e` |
+| `compute` | 1 | 99.875 (1.00x) | 99.381 (1.00x) | 97.503 (1.00x) | 89.741 (1.00x) | `0xefde3c691f226b7d` |
+| `compute` | 2 | 51.915 (1.93x) | 51.434 (1.93x) | 58.463 (1.68x) | 47.338 (1.88x) | `0xefde3c691f226b7d` |
+| `compute` | 4 | 26.202 (3.82x) | 26.254 (3.78x) | 30.430 (3.17x) | 24.475 (3.67x) | `0xefde3c691f226b7d` |
+| `compute` | 8 | 16.999 (5.83x) | 17.346 (5.69x) | 19.247 (4.87x) | 14.199 (6.32x) | `0xefde3c691f226b7d` |
+| `skew` | 1 | 215.439 (1.00x) | 215.179 (1.00x) | 212.369 (1.00x) | 194.662 (1.00x) | `0x6af822981da6d9f6` |
+| `skew` | 2 | 113.763 (1.89x) | 113.740 (1.89x) | 127.480 (1.67x) | 104.187 (1.87x) | `0x6af822981da6d9f6` |
+| `skew` | 4 | 57.773 (3.71x) | 58.202 (3.70x) | 66.348 (3.19x) | 53.711 (3.62x) | `0x6af822981da6d9f6` |
+| `skew` | 8 | 33.225 (6.48x) | 33.242 (6.47x) | 41.537 (5.27x) | 27.674 (6.96x) | `0x6af822981da6d9f6` |
+| `pipeline` | 1 | 13.782 (1.00x) | 13.606 (1.00x) | 13.367 (1.00x) | 9.607 (1.00x) | `0x80805fbe82324911` |
+| `pipeline` | 2 | 49.135 (0.28x) | 53.117 (0.26x) | 78.568 (0.17x) | 16.847 (0.58x) | `0x80805fbe82324911` |
+| `pipeline` | 4 | 91.515 (0.15x) | 100.578 (0.14x) | 87.897 (0.14x) | 48.564 (0.20x) | `0x80805fbe82324911` |
+| `pipeline` | 8 | 147.726 (0.09x) | 153.127 (0.09x) | 153.105 (0.09x) | 109.272 (0.09x) | `0x80805fbe82324911` |
+| `hostio` | 1 | 5.798 (1.00x) | 9.543 (1.00x) | 22.778 (1.00x) | 4.196 (1.00x) | `0x53e7bd1dbb0a6f49` |
+| `hostio` | 2 | 5.320 (1.10x) | 9.444 (1.03x) | 25.381 (0.89x) | 2.610 (1.59x) | `0x53e7bd1dbb0a6f49` |
+| `hostio` | 4 | 4.687 (1.23x) | 8.905 (1.04x) | 29.603 (0.81x) | 2.065 (2.01x) | `0x53e7bd1dbb0a6f49` |
+| `hostio` | 8 | 8.817 (0.62x) | 15.180 (0.62x) | 40.220 (0.54x) | 5.131 (0.77x) | `0x53e7bd1dbb0a6f49` |
+| `net` | 1 | 5.305 (1.00x) | 8.376 (1.00x) | 18.093 (1.00x) | 10.365 (1.00x) | `0x6d323ed640f25384` |
+| `net` | 2 | 2.930 (1.76x) | 4.366 (1.87x) | 14.787 (1.21x) | 6.602 (1.75x) | `0x6d323ed640f25384` |
+| `net` | 4 | 2.788 (1.81x) | 3.905 (2.07x) | 10.482 (1.58x) | 4.779 (2.24x) | `0x6d323ed640f25384` |
+| `net` | 8 | 5.446 (0.95x) | 6.048 (1.41x) | 12.033 (1.27x) | 4.528 (2.37x) | `0x6d323ed640f25384` |
+| `idle-step` | 1 | 0.023 (1.00x) | 0.041 (1.00x) | 0.076 (1.00x) | 0.009 (1.00x) | `0x600d5afecafe0001` |
+| `idle-step` | 2 | 0.041 (0.64x) | 0.057 (0.74x) | 0.114 (0.64x) | 0.021 (0.43x) | `0x600d5afecafe0001` |
+| `idle-step` | 4 | 0.043 (0.56x) | 0.058 (0.72x) | 0.109 (0.69x) | 0.019 (0.50x) | `0x600d5afecafe0001` |
+| `idle-step` | 8 | 0.043 (0.60x) | 0.058 (0.72x) | 0.101 (0.73x) | 0.022 (0.42x) | `0x600d5afecafe0001` |
+| `python-boot` | 1 | 259.172 (1.00x) | 237.880 (1.00x) | 289.040 (1.00x) | 108.052 (1.00x) | `0x000000000000006e` |
+| `python-boot` | 2 | 286.960 (0.91x) | 273.870 (0.86x) | 342.385 (0.95x) | 127.900 (0.82x) | `0x000000000000006e` |
+| `python-boot` | 4 | 292.828 (0.90x) | 276.416 (0.86x) | 346.537 (0.94x) | 127.872 (0.84x) | `0x000000000000006e` |
+| `python-boot` | 8 | 302.143 (0.85x) | 282.290 (0.84x) | 350.316 (0.92x) | 129.375 (0.83x) | `0x000000000000006e` |
 
 ### Aggregate Throughput Across Platforms
 
 | Suite | vCPUs | Unit | Linux KVM (`x86_64`) | Linux MSHV (`x86_64`) | Windows WHP (`x86_64`) | macOS HVF (`aarch64`) |
 |---|---:|---|---:|---:|---:|---:|
-| `compute` | 1 | `Mops/s` | 444.16 | 447.13 | 431.45 | 476.30 |
-| `compute` | 2 | `Mops/s` | 860.82 | 868.39 | 728.98 | 906.38 |
-| `compute` | 4 | `Mops/s` | 1684.03 | 1698.02 | 1351.59 | 1767.68 |
-| `compute` | 8 | `Mops/s` | 2582.72 | 2448.30 | 1634.62 | 2923.60 |
-| `skew` | 1 | `Mops/s` | 448.92 | 451.23 | 435.47 | 480.77 |
-| `skew` | 2 | `Mops/s` | 851.62 | 857.81 | 708.78 | 898.04 |
-| `skew` | 4 | `Mops/s` | 1663.65 | 1665.05 | 1389.54 | 1739.54 |
-| `skew` | 8 | `Mops/s` | 2905.22 | 2905.72 | 2422.20 | 3354.14 |
-| `pipeline` | 1 | `pipelines/s` | 1145.28 | 1139.76 | 1080.88 | 1566.35 |
-| `pipeline` | 2 | `pipelines/s` | 310.14 | 310.23 | 170.61 | 872.29 |
-| `pipeline` | 4 | `pipelines/s` | 173.24 | 194.95 | 157.38 | 324.72 |
-| `pipeline` | 8 | `pipelines/s` | 119.78 | 109.16 | 95.92 | 146.71 |
-| `hostio` | 1 | `ops/s` | 11194.59 | 6802.11 | 2718.36 | 14794.07 |
-| `hostio` | 2 | `ops/s` | 12055.83 | 7050.53 | 2515.94 | 21272.25 |
-| `hostio` | 4 | `ops/s` | 14555.44 | 7759.30 | 1917.46 | 17993.69 |
-| `hostio` | 8 | `ops/s` | 7250.16 | 5388.22 | 1443.16 | 12259.95 |
-| `net` | 1 | `dgrams/s` | 8831.74 | 5110.22 | 2567.00 | 6670.77 |
-| `net` | 2 | `dgrams/s` | 6071.48 | 2748.55 | 1208.07 | 8625.74 |
-| `net` | 4 | `dgrams/s` | 6676.88 | 4552.44 | 1443.44 | 10898.76 |
-| `net` | 8 | `dgrams/s` | 7790.72 | 5355.58 | 1789.61 | 13781.87 |
-| `idle-step` | 1 | `steps/s` | 40730.29 | 23279.97 | 10106.11 | 88970.94 |
-| `idle-step` | 2 | `steps/s` | 23509.98 | 17559.57 | 8529.69 | 47512.99 |
-| `idle-step` | 4 | `steps/s` | 23569.13 | 17375.85 | 14574.60 | 33200.81 |
-| `idle-step` | 8 | `steps/s` | 20636.75 | 16860.60 | 14334.35 | 39064.03 |
-| `python-boot` | 1 | `boots/s` | 3.93 | 4.26 | 2.72 | 8.65 |
-| `python-boot` | 2 | `boots/s` | 3.14 | 3.85 | 2.44 | 7.55 |
-| `python-boot` | 4 | `boots/s` | 3.14 | 3.82 | 2.43 | 7.54 |
-| `python-boot` | 8 | `boots/s` | 3.09 | 3.70 | 2.26 | 7.36 |
+| `compute` | 1 | `Mops/s` | 431.47 | 434.32 | 436.76 | 481.32 |
+| `compute` | 2 | `Mops/s` | 831.27 | 837.08 | 733.04 | 906.34 |
+| `compute` | 4 | `Mops/s` | 1646.10 | 1641.94 | 1383.42 | 1766.71 |
+| `compute` | 8 | `Mops/s` | 2516.47 | 2473.07 | 2125.35 | 3044.01 |
+| `skew` | 1 | `Mops/s` | 436.48 | 436.82 | 441.90 | 483.15 |
+| `skew` | 2 | `Mops/s` | 826.54 | 826.54 | 738.45 | 902.18 |
+| `skew` | 4 | `Mops/s` | 1617.85 | 1616.31 | 1407.67 | 1746.71 |
+| `skew` | 8 | `Mops/s` | 2828.15 | 2826.60 | 2330.77 | 3361.72 |
+| `pipeline` | 1 | `pipelines/s` | 1161.43 | 1176.49 | 1186.62 | 1638.77 |
+| `pipeline` | 2 | `pipelines/s` | 324.63 | 300.79 | 204.45 | 956.20 |
+| `pipeline` | 4 | `pipelines/s` | 175.36 | 159.09 | 170.64 | 335.08 |
+| `pipeline` | 8 | `pipelines/s` | 107.88 | 104.27 | 102.87 | 144.84 |
+| `hostio` | 1 | `ops/s` | 11008.94 | 6689.16 | 2752.11 | 15334.87 |
+| `hostio` | 2 | `ops/s` | 12080.87 | 6862.06 | 2447.22 | 24441.81 |
+| `hostio` | 4 | `ops/s` | 13501.80 | 6953.55 | 2242.58 | 30853.52 |
+| `hostio` | 8 | `ops/s` | 6841.03 | 4143.84 | 1496.33 | 11744.58 |
+| `net` | 1 | `dgrams/s` | 11713.81 | 7423.38 | 3536.25 | 5867.72 |
+| `net` | 2 | `dgrams/s` | 20673.64 | 13914.11 | 4266.48 | 10239.58 |
+| `net` | 4 | `dgrams/s` | 21196.59 | 15358.60 | 5573.07 | 13132.37 |
+| `net` | 8 | `dgrams/s` | 11113.36 | 10439.27 | 4492.02 | 13891.28 |
+| `idle-step` | 1 | `steps/s` | 36129.29 | 22899.15 | 12951.27 | 98765.43 |
+| `idle-step` | 2 | `steps/s` | 23101.62 | 16855.84 | 8238.08 | 42714.05 |
+| `idle-step` | 4 | `steps/s` | 20087.18 | 16574.95 | 8876.07 | 49433.68 |
+| `idle-step` | 8 | `steps/s` | 21698.03 | 16542.32 | 9431.74 | 41370.39 |
+| `python-boot` | 1 | `boots/s` | 3.70 | 4.16 | 2.54 | 9.13 |
+| `python-boot` | 2 | `boots/s` | 3.38 | 3.59 | 2.41 | 7.51 |
+| `python-boot` | 4 | `boots/s` | 3.32 | 3.58 | 2.39 | 7.69 |
+| `python-boot` | 8 | `boots/s` | 3.14 | 3.49 | 2.34 | 7.59 |
 
 ### Cold-Boot Startup Latency (ms)
 
 | Suite | vCPUs | Linux KVM (`x86_64`) | Linux MSHV (`x86_64`) | Windows WHP (`x86_64`) | macOS HVF (`aarch64`) |
 |---|---:|---:|---:|---:|---:|
-| `idle-step` | 1 | 10.35 | 9.29 | 67.03 | 2.80 |
-| `idle-step` | 2 | 22.21 | 10.38 | 69.02 | 5.74 |
-| `idle-step` | 4 | 22.65 | 11.21 | 71.26 | 6.17 |
-| `idle-step` | 8 | 26.08 | 13.27 | 74.11 | 6.50 |
-| `python-boot` | 1 | 245.55 | 231.95 | 288.45 | 115.25 |
-| `python-boot` | 2 | 308.35 | 257.26 | 336.83 | 129.20 |
-| `python-boot` | 4 | 308.95 | 258.44 | 339.49 | 130.14 |
-| `python-boot` | 8 | 309.29 | 267.14 | 354.67 | 133.52 |
+| `idle-step` | 1 | 10.44 | 9.64 | 65.44 | 2.55 |
+| `idle-step` | 2 | 26.75 | 11.23 | 68.15 | 5.53 |
+| `idle-step` | 4 | 31.91 | 12.42 | 70.30 | 5.74 |
+| `idle-step` | 8 | 42.94 | 14.80 | 72.42 | 6.00 |
+| `python-boot` | 1 | 259.17 | 237.88 | 289.04 | 108.05 |
+| `python-boot` | 2 | 286.96 | 273.87 | 342.38 | 127.90 |
+| `python-boot` | 4 | 292.83 | 276.42 | 346.54 | 127.87 |
+| `python-boot` | 8 | 302.14 | 282.29 | 350.32 | 129.38 |
 
 ### Per-Port SMP Telemetry (`VM Exits / SendIpi / Dormant AP Epochs`)
 
 | Suite | vCPUs | Linux KVM (`x86_64`) | Linux MSHV (`x86_64`) | Windows WHP (`x86_64`) | macOS HVF (`aarch64`) |
 |---|---:|---:|---:|---:|---:|
-| `compute` | 2 | 48 / 24 / 0 | 60 / 34 / 0 | 56 / 31 / 0 | 43 / 16 / 0 |
-| `compute` | 4 | 122 / 66 / 0 | 120 / 64 / 0 | 118 / 63 / 0 | 116 / 38 / 0 |
-| `compute` | 8 | 249 / 127 / 0 | 252 / 129 / 0 | 250 / 130 / 0 | 196 / 65 / 0 |
-| `skew` | 2 | 103 / 79 / 0 | 119 / 87 / 0 | 108 / 79 / 0 | 58 / 20 / 0 |
-| `skew` | 4 | 241 / 177 / 0 | 237 / 174 / 0 | 228 / 167 / 0 | 112 / 35 / 0 |
-| `skew` | 8 | 457 / 332 / 0 | 463 / 335 / 0 | 600 / 448 / 0 | 249 / 112 / 0 |
-| `pipeline` | 2 | 3319 / 3113 / 0 | 3225 / 2879 / 0 | 3397 / 3122 / 0 | 1372 / 484 / 0 |
-| `pipeline` | 4 | 4781 / 3914 / 0 | 4851 / 3952 / 0 | 3873 / 3376 / 0 | 1397 / 528 / 0 |
-| `pipeline` | 8 | 14295 / 8686 / 0 | 11117 / 6993 / 0 | 9712 / 6299 / 0 | 12567 / 4751 / 0 |
-| `hostio` | 2 | 1696 / 161 / 4 | 1912 / 306 / 0 | 2014 / 333 / 4 | 1713 / 68 / 16 |
-| `hostio` | 4 | 2210 / 402 / 39 | 2409 / 510 / 32 | 2593 / 600 / 41 | 2364 / 319 / 48 |
-| `hostio` | 8 | 3196 / 981 / 105 | 3331 / 984 / 103 | 3365 / 990 / 101 | 3971 / 915 / 112 |
-| `net` | 2 | 2233 / 331 / 786 | 3001 / 811 / 300 | 2451 / 531 / 484 | 2746 / 287 / 1099 |
-| `net` | 4 | 2765 / 661 / 960 | 2619 / 631 / 336 | 2652 / 652 / 882 | 2894 / 464 / 1768 |
-| `net` | 8 | 2862 / 740 / 1309 | 2650 / 688 / 721 | 2658 / 688 / 1035 | 3305 / 638 / 1406 |
+| `compute` | 2 | 48 / 24 / 0 | 56 / 32 / 0 | 57 / 31 / 0 | 40 / 16 / 0 |
+| `compute` | 4 | 121 / 65 / 0 | 120 / 64 / 0 | 122 / 66 / 0 | 106 / 36 / 0 |
+| `compute` | 8 | 246 / 125 / 0 | 252 / 128 / 0 | 241 / 126 / 0 | 199 / 66 / 0 |
+| `skew` | 2 | 110 / 83 / 0 | 120 / 88 / 0 | 108 / 81 / 0 | 59 / 22 / 0 |
+| `skew` | 4 | 235 / 173 / 0 | 222 / 163 / 0 | 217 / 158 / 0 | 116 / 38 / 0 |
+| `skew` | 8 | 453 / 327 / 0 | 452 / 325 / 0 | 553 / 412 / 0 | 243 / 100 / 0 |
+| `pipeline` | 2 | 2117 / 1905 / 0 | 2052 / 1836 / 0 | 2485 / 2090 / 0 | 588 / 276 / 0 |
+| `pipeline` | 4 | 3537 / 2634 / 0 | 4120 / 2909 / 0 | 2951 / 2309 / 0 | 1097 / 411 / 0 |
+| `pipeline` | 8 | 9381 / 5594 / 0 | 8363 / 5055 / 0 | 6556 / 4197 / 0 | 10217 / 3874 / 0 |
+| `hostio` | 2 | 1769 / 234 / 3 | 1889 / 284 / 0 | 2015 / 343 / 3 | 1629 / 42 / 16 |
+| `hostio` | 4 | 2186 / 392 / 40 | 2469 / 531 / 33 | 2400 / 500 / 40 | 2019 / 198 / 48 |
+| `hostio` | 8 | 3192 / 981 / 102 | 3603 / 1125 / 102 | 3268 / 935 / 105 | 3638 / 811 / 112 |
+| `net` | 2 | 1203 / 43 / 2 | 1157 / 35 / 5 | 1272 / 50 / 6 | 4301 / 694 / 8 |
+| `net` | 4 | 1416 / 92 / 19 | 1392 / 85 / 17 | 1386 / 77 / 16 | 4068 / 655 / 29 |
+| `net` | 8 | 1747 / 196 / 51 | 1949 / 279 / 51 | 1583 / 158 / 53 | 3657 / 596 / 62 |
 | `idle-step` | 2 | 8 / 0 / 8 | 8 / 0 / 8 | 8 / 0 / 8 | 8 / 0 / 8 |
 | `idle-step` | 4 | 8 / 0 / 24 | 8 / 0 / 24 | 8 / 0 / 24 | 8 / 0 / 24 |
 | `idle-step` | 8 | 8 / 0 / 56 | 8 / 0 / 56 | 8 / 0 / 56 | 8 / 0 / 56 |
-| `python-boot` | 2 | 221 / 68 / 0 | 207 / 61 / 0 | 224 / 69 / 0 | 185 / 20 / 0 |
-| `python-boot` | 4 | 247 / 71 / 0 | 229 / 62 / 0 | 255 / 75 / 0 | 227 / 26 / 0 |
-| `python-boot` | 8 | 285 / 70 / 20 | 278 / 66 / 20 | 295 / 74 / 20 | 297 / 36 / 20 |
+| `python-boot` | 2 | 205 / 60 / 0 | 205 / 60 / 0 | 206 / 60 / 0 | 185 / 20 / 0 |
+| `python-boot` | 4 | 251 / 73 / 0 | 229 / 62 / 0 | 234 / 64 / 0 | 205 / 20 / 0 |
+| `python-boot` | 8 | 286 / 69 / 20 | 276 / 65 / 20 | 273 / 63 / 20 | 254 / 23 / 20 |
 
 ### Host Process CPU Time (`User + Sys`) & `% of Wall`
 
@@ -212,34 +225,34 @@ were measured on the exact same cloud hardware SKU (`Azure Standard_D8ds_v5`,
 
 | Suite | vCPUs | Linux KVM (`x86_64`) | Linux MSHV (`x86_64`) | Windows WHP (`x86_64`) | macOS HVF (`aarch64`) |
 |---|---:|---:|---:|---:|---:|
-| `compute` | 1 | 777.55 ms (100.0%) | 772.31 ms (100.0%) | 0.00 ms (0.0%) | 722.00 ms (99.6%) |
-| `compute` | 2 | 780.57 ms (194.6%) | 793.47 ms (199.6%) | 0.00 ms (0.0%) | 741.88 ms (194.8%) |
-| `compute` | 4 | 799.64 ms (390.0%) | 794.06 ms (390.5%) | 15.62 ms (6.1%) | 759.61 ms (388.9%) |
-| `compute` | 8 | 926.39 ms (693.0%) | 974.31 ms (690.9%) | 15.62 ms (7.4%) | 790.35 ms (669.3%) |
-| `skew` | 1 | 1676.53 ms (100.0%) | 1667.78 ms (100.0%) | 0.00 ms (0.0%) | 1562.18 ms (99.8%) |
-| `skew` | 2 | 1766.00 ms (199.8%) | 1752.87 ms (199.8%) | 0.00 ms (0.0%) | 1669.38 ms (199.2%) |
-| `skew` | 4 | 1759.72 ms (389.0%) | 1742.95 ms (385.6%) | 0.00 ms (0.0%) | 1671.81 ms (386.4%) |
-| `skew` | 8 | 1993.74 ms (769.7%) | 1987.61 ms (767.5%) | 46.88 ms (15.1%) | 1691.50 ms (753.9%) |
-| `pipeline` | 1 | 112.01 ms (100.2%) | 112.32 ms (100.0%) | 0.00 ms (0.0%) | 81.63 ms (99.9%) |
-| `pipeline` | 2 | 812.95 ms (197.0%) | 806.43 ms (195.5%) | 125.00 ms (16.7%) | 282.01 ms (192.2%) |
-| `pipeline` | 4 | 2873.62 ms (388.9%) | 2513.72 ms (382.9%) | 156.25 ms (19.2%) | 1526.68 ms (387.3%) |
-| `pipeline` | 8 | 7611.59 ms (712.3%) | 8351.36 ms (712.2%) | 578.12 ms (43.3%) | 6239.45 ms (715.2%) |
-| `hostio` | 1 | 45.92 ms (100.4%) | 75.39 ms (100.2%) | 93.75 ms (49.8%) | 34.56 ms (99.9%) |
-| `hostio` | 2 | 80.96 ms (190.6%) | 127.39 ms (175.4%) | 109.38 ms (53.7%) | 46.27 ms (192.2%) |
-| `hostio` | 4 | 120.94 ms (343.8%) | 203.39 ms (308.2%) | 156.25 ms (58.5%) | 84.72 ms (297.7%) |
-| `hostio` | 8 | 460.08 ms (651.5%) | 455.63 ms (479.5%) | 406.25 ms (114.5%) | 256.77 ms (614.8%) |
-| `net` | 1 | 62.24 ms (107.4%) | 103.84 ms (103.6%) | 93.75 ms (47.0%) | 62.17 ms (81.0%) |
-| `net` | 2 | 118.74 ms (140.8%) | 259.54 ms (139.3%) | 250.00 ms (59.0%) | 82.60 ms (139.2%) |
-| `net` | 4 | 148.22 ms (193.3%) | 222.54 ms (197.9%) | 218.75 ms (61.7%) | 94.23 ms (200.6%) |
-| `net` | 8 | 196.98 ms (299.7%) | 258.77 ms (270.7%) | 234.38 ms (81.9%) | 130.02 ms (350.0%) |
-| `idle-step` | 1 | 0.34 ms (173.6%) | 0.42 ms (122.8%) | 0.00 ms (0.0%) | 0.09 ms (104.5%) |
-| `idle-step` | 2 | 0.54 ms (157.8%) | 0.54 ms (118.1%) | 0.00 ms (0.0%) | 0.17 ms (103.9%) |
-| `idle-step` | 4 | 0.57 ms (167.0%) | 0.55 ms (119.0%) | 0.00 ms (0.0%) | 0.20 ms (83.0%) |
-| `idle-step` | 8 | 0.72 ms (185.0%) | 0.57 ms (121.0%) | 0.00 ms (0.0%) | 0.21 ms (101.6%) |
-| `python-boot` | 1 | 1234.81 ms (97.1%) | 1172.39 ms (100.0%) | 812.50 ms (44.2%) | 577.47 ms (99.9%) |
-| `python-boot` | 2 | 1567.05 ms (98.3%) | 1306.93 ms (100.7%) | 765.62 ms (37.3%) | 656.30 ms (99.1%) |
-| `python-boot` | 4 | 1568.60 ms (98.5%) | 1322.61 ms (101.1%) | 796.88 ms (38.8%) | 659.43 ms (99.5%) |
-| `python-boot` | 8 | 1615.00 ms (99.9%) | 1377.11 ms (101.9%) | 828.12 ms (37.5%) | 680.35 ms (100.2%) |
+| `compute` | 1 | 800.40 ms (100.0%) | 794.96 ms (100.0%) | 0.00 ms (0.0%) | 716.72 ms (99.9%) |
+| `compute` | 2 | 808.96 ms (194.8%) | 823.11 ms (199.6%) | 0.00 ms (0.0%) | 739.51 ms (194.1%) |
+| `compute` | 4 | 820.16 ms (391.0%) | 820.07 ms (390.0%) | 0.00 ms (0.0%) | 762.12 ms (390.0%) |
+| `compute` | 8 | 951.37 ms (693.4%) | 979.49 ms (701.6%) | 31.25 ms (19.2%) | 791.38 ms (697.8%) |
+| `skew` | 1 | 1724.30 ms (100.0%) | 1722.78 ms (100.0%) | 0.00 ms (0.0%) | 1556.06 ms (99.9%) |
+| `skew` | 2 | 1820.13 ms (199.9%) | 1819.05 ms (199.8%) | 0.00 ms (0.0%) | 1665.57 ms (199.7%) |
+| `skew` | 4 | 1786.89 ms (384.2%) | 1798.05 ms (386.2%) | 31.25 ms (5.8%) | 1655.80 ms (384.3%) |
+| `skew` | 8 | 2046.39 ms (769.1%) | 2052.46 ms (770.9%) | 62.50 ms (19.4%) | 1690.09 ms (755.0%) |
+| `pipeline` | 1 | 110.24 ms (100.0%) | 108.96 ms (100.2%) | 0.00 ms (0.0%) | 78.10 ms (100.0%) |
+| `pipeline` | 2 | 776.40 ms (196.9%) | 841.17 ms (197.7%) | 62.50 ms (10.0%) | 258.12 ms (192.8%) |
+| `pipeline` | 4 | 2829.34 ms (387.6%) | 3084.38 ms (383.3%) | 62.50 ms (8.3%) | 1488.20 ms (389.6%) |
+| `pipeline` | 8 | 8866.23 ms (747.2%) | 8975.22 ms (731.1%) | 218.75 ms (17.6%) | 6597.98 ms (746.6%) |
+| `hostio` | 1 | 46.70 ms (100.4%) | 76.58 ms (100.1%) | 93.75 ms (50.4%) | 33.39 ms (100.0%) |
+| `hostio` | 2 | 82.69 ms (195.1%) | 131.72 ms (176.5%) | 171.88 ms (82.2%) | 40.47 ms (193.2%) |
+| `hostio` | 4 | 134.26 ms (354.1%) | 225.21 ms (305.9%) | 140.62 ms (61.6%) | 58.64 ms (353.4%) |
+| `hostio` | 8 | 478.90 ms (639.9%) | 580.22 ms (469.6%) | 390.62 ms (114.2%) | 281.14 ms (644.9%) |
+| `net` | 1 | 54.65 ms (125.0%) | 82.87 ms (120.1%) | 46.88 ms (32.4%) | 75.71 ms (86.8%) |
+| `net` | 2 | 52.19 ms (210.7%) | 74.87 ms (203.5%) | 46.88 ms (39.1%) | 82.37 ms (164.7%) |
+| `net` | 4 | 88.72 ms (367.3%) | 112.83 ms (338.4%) | 31.25 ms (34.0%) | 110.99 ms (284.7%) |
+| `net` | 8 | 305.63 ms (663.4%) | 261.41 ms (533.0%) | 109.38 ms (96.0%) | 188.14 ms (510.5%) |
+| `idle-step` | 1 | 0.37 ms (167.1%) | 0.44 ms (126.2%) | 0.00 ms (0.0%) | 0.08 ms (103.7%) |
+| `idle-step` | 2 | 0.53 ms (153.0%) | 0.57 ms (121.2%) | 0.00 ms (0.0%) | 0.18 ms (95.6%) |
+| `idle-step` | 4 | 0.64 ms (161.5%) | 0.59 ms (122.9%) | 0.00 ms (0.0%) | 0.18 ms (113.1%) |
+| `idle-step` | 8 | 0.74 ms (201.8%) | 0.61 ms (125.3%) | 0.00 ms (0.0%) | 0.20 ms (105.0%) |
+| `python-boot` | 1 | 1302.70 ms (96.3%) | 1201.97 ms (99.9%) | 828.12 ms (42.1%) | 547.68 ms (100.0%) |
+| `python-boot` | 2 | 1454.91 ms (98.3%) | 1402.33 ms (100.6%) | 750.00 ms (36.2%) | 649.80 ms (97.5%) |
+| `python-boot` | 4 | 1486.96 ms (98.8%) | 1412.87 ms (101.1%) | 781.25 ms (37.3%) | 645.55 ms (99.3%) |
+| `python-boot` | 8 | 1580.24 ms (99.4%) | 1458.60 ms (101.8%) | 843.75 ms (39.6%) | 664.50 ms (100.9%) |
 
 ---
 
@@ -249,6 +262,6 @@ were measured on the exact same cloud hardware SKU (`Azure Standard_D8ds_v5`,
 
 | Suite | vCPUs | Startup (ms) | Capture p50 (ms) | Resume In-Place p50 (ms) | Restore Cold p50 (ms) | Move In-Place p50 / p99 (ms) | Sparse Payload (`32 MiB` Scratch) |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `move` | 2 | 21.29 | 26.402 | 9.121 | 15.596 | 24.239 / 29.408 | 7528.9 KiB (4.35x, 77.0% saved) |
-| `move` | 4 | 23.10 | 25.044 | 9.435 | 15.791 | 23.236 / 26.051 | 7925.1 KiB (4.13x, 75.8% saved) |
-| `move` | 8 | 25.02 | 27.772 | 10.779 | 17.095 | 27.601 / 33.539 | 8729.5 KiB (3.75x, 73.4% saved) |
+| `move` | 2 | 25.47 | 25.834 | 9.354 | 15.817 | 24.685 / 28.136 | 7556.9 KiB (4.34x, 76.9% saved) |
+| `move` | 4 | 29.15 | 27.601 | 9.940 | 16.124 | 25.573 / 26.827 | 7981.1 KiB (4.11x, 75.6% saved) |
+| `move` | 8 | 41.79 | 28.656 | 11.487 | 17.905 | 26.975 / 30.297 | 8805.5 KiB (3.72x, 73.1% saved) |
