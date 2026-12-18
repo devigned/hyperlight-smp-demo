@@ -193,7 +193,7 @@ Compare a candidate run against a saved baseline:
 ## Dependencies
 
 Pinned upstream revisions:
-- `devigned/hyperlight-unikraft` (`7bbbcc7cc3c41a84c3587fec58039413c7da7834`)
-- `devigned/hyperlight` (`a8a3b59c0d231cd6a9cc27ff3416a4cb7d252a8f`)
-- `devigned/unikraft` (`781c765a72e95a86a0ce406cfb610acf6699dfff`)
+- `devigned/hyperlight-unikraft` (`ada508338e34b504dc022b615245883c0c49573e`)
+- `devigned/hyperlight` (`bc7201259258d8214a9ce19ba58f230c041dcf32`)
+- `devigned/unikraft` (`bb90873505dbd68fc659e45c7f83bd1e9bc21899`)
 - `devigned/app-elfloader` (`3882accb0891d2afbe7a700eb5c12d41712f961c`)
