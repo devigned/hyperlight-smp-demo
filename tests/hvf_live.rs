@@ -11,6 +11,9 @@ async fn hvf_arm64_smp_executes_suites_and_rejects_live_move() {
             SuiteSelector::IdleStep,
             SuiteSelector::Compute,
             SuiteSelector::Skew,
+            SuiteSelector::PipelineExec,
+            SuiteSelector::PipelinePipe,
+            SuiteSelector::Pipeline,
         ],
         cpus: vec![1, 2],
         iterations: 1,
@@ -26,7 +29,7 @@ async fn hvf_arm64_smp_executes_suites_and_rejects_live_move() {
     assert_eq!(report.host_os, "macos");
     assert_eq!(report.host_arch, "aarch64");
     assert!(report.kernel_release.starts_with("Darwin "));
-    assert_eq!(report.cells.len(), 6);
+    assert_eq!(report.cells.len(), 12);
 
     let find = |suite: &str, vcpus: u32| {
         report
@@ -44,6 +47,16 @@ async fn hvf_arm64_smp_executes_suites_and_rejects_live_move() {
     assert_eq!(find("skew", 1).digest_hex, "0x6af822981da6d9f6");
     assert_eq!(find("skew", 2).digest_hex, "0x6af822981da6d9f6");
     assert_eq!(find("skew", 2).observed_cpu_mask_hex, "0x3");
+
+    assert_eq!(find("pipeline", 1).digest_hex, "0x80805fbe82324911");
+    assert_eq!(find("pipeline", 2).digest_hex, "0x80805fbe82324911");
+    assert_eq!(find("pipeline-pipe", 1).digest_hex, "0x80805fbe82324911");
+    assert_eq!(find("pipeline-pipe", 2).digest_hex, "0x80805fbe82324911");
+    assert_eq!(
+        find("pipeline-exec", 1).digest_hex,
+        find("pipeline-exec", 2).digest_hex
+    );
+    assert_eq!(find("pipeline-exec", 1).bandwidth_mib_s, 0.0);
 
     assert_eq!(find("idle-step", 2).digest_hex, "0x600d5afecafe0001");
     assert!(

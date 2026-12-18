@@ -10,7 +10,7 @@ on Linux `x86-64` KVM, Linux `x86-64` MSHV (`/dev/mshv`), macOS Apple Silicon
 ```sh
 hyperlight-smp-demo [OPTIONS]
 
-  --suite <NAME>            all|compute|skew|pipeline|hostio|net|move|idle-step|python-boot
+  --suite <NAME>            all|compute|skew|pipeline|pipeline-exec|pipeline-pipe|hostio|net|move|idle-step|python-boot
   --cpus <LIST>             Comma-separated vCPU counts [default: 1,2,4,8]
   --iterations <N>          Timed iterations per (suite, vcpus) cell [default: 8]
   --move-iterations <N>     Live moves per vCPU count in the move suite [default: 24]
@@ -58,6 +58,8 @@ Every multi-vCPU cell verifies:
 | `compute` | `compute_balanced` | Strong-scaled fixed-point Q4.28 Mandelbrot tile rendering (`64` tiles, `1 MiB` shared `mmap`) across `vcpus` `CLONE_THREAD` workers. |
 | `skew` | `compute_skewed` | `4 * vcpus` tasks where every 4th task is `16x` heavier. Quantifies cooperative idle-AP work stealing against static round-robin placement. |
 | `pipeline` | `proc_pipeline` | Concurrent 3-stage `emit \| transform \| verify` Unix pipelines (`vfork` + `execve` + `pipe2`) streaming `32 KiB` per pipeline across `vcpus`. |
+| `pipeline-exec` | `proc_pipeline_exec` | Opt-in diagnostic control (excluded from `--suite all`): `48` `vfork` + `execve` + `exit` cycles with the same wave width as `pipeline` and zero pipe data transfer. |
+| `pipeline-pipe` | `proc_pipeline_pipe` | Opt-in diagnostic control (excluded from `--suite all`): `16` persistent 3-stage pipelines streaming `32 KiB` per pipeline with zero `vfork`/`execve` inside the timed window. |
 | `hostio` | `host_io` | Concurrent per-vCPU `hostfs` `openat`/`fstat`/`pread64` (`16 KiB` chunks) across all APs paired with concurrent BSP `HLCALL_IOC_HOSTCALL` (`kv.hash`) host callbacks. |
 | `net` | `host_net` | Concurrent AP `1,024`-byte UDP loopback datagram echo round-trips through `hostnet` (`NetworkPolicy::AllowAll`). |
 | `move` | `move_init` + `move_epochs` | Linux `x86-64` KVM only: low-latency (`~25 ms`) 1-to-1 `PausedMachine` live moves (`move_kvm_smp`, `pause_kvm_smp` + `resume_paused_kvm_smp`, `pause_kvm_smp` + `restore_paused_kvm_smp`) over a live `2 MiB` multi-thread `mmap` + `MADV_DONTNEED` working set. Skipped by `--suite all` on Linux MSHV, macOS HVF, and Windows WHP. |

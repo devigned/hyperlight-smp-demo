@@ -21,6 +21,8 @@ const MAX_VCPUS: usize = 8;
 const MAX_SKEW_TASKS: usize = 4 * MAX_VCPUS; // 32
 const MAX_PIPES: usize = 4;
 const MAX_PIPE_SLOTS: usize = MAX_PIPES * 3; // 12
+const MAX_PERSIST_PIPES: usize = 16;
+const MAX_PERSIST_SLOTS: usize = MAX_PERSIST_PIPES * 3; // 48
 
 const TILE_SIDE: usize = 64;
 const TILE_PIXELS: usize = TILE_SIDE * TILE_SIDE;
@@ -644,12 +646,11 @@ pub fn run_proc_pipeline(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
     };
     let total_pipes = parse_u64(a1).unwrap_or(16) as usize;
     let vcpus = vcpus_u64 as usize;
-    if !(1..=MAX_VCPUS).contains(&vcpus) || total_pipes == 0 || !total_pipes.is_multiple_of(vcpus) {
+    if !(1..=MAX_VCPUS).contains(&vcpus) || total_pipes == 0 {
         return (31, 0);
     }
 
-    let pipes_per_wave = vcpus.min(MAX_PIPES);
-    let waves = total_pipes / pipes_per_wave;
+    let max_wave_pipes = vcpus.min(MAX_PIPES);
     PP_VCPUS.store(vcpus, Ordering::Release);
     PP_CPUS.store(0, Ordering::Release);
     PP_ERR.store(0, Ordering::Release);
@@ -660,8 +661,9 @@ pub fn run_proc_pipeline(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
     let t0_ns = clock_monotonic_ns();
     let t0_cyc = rdtsc_ordered();
 
-    let mut wave = 0usize;
-    while wave < waves {
+    let mut base_pipe = 0usize;
+    while base_pipe < total_pipes {
+        let pipes_per_wave = (total_pipes - base_pipe).min(max_wave_pipes);
         let mut out_readers = [-1i32; MAX_PIPES];
         let mut seeds = [0u64; MAX_PIPES];
         let slots = pipes_per_wave * 3;
@@ -686,7 +688,7 @@ pub fn run_proc_pipeline(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
                 return (32, 0);
             }
 
-            let seed = ((wave * pipes_per_wave + p + 1) as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+            let seed = ((base_pipe + p + 1) as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
             seeds[p] = seed;
             out_readers[p] = p_out[0];
 
@@ -784,7 +786,7 @@ pub fn run_proc_pipeline(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
         if wave_failed || PP_ERR.load(Ordering::Acquire) != 0 {
             return (34, 0);
         }
-        wave += 1;
+        base_pipe += pipes_per_wave;
     }
 
     let dt_cyc = rdtsc_ordered().saturating_sub(t0_cyc);
@@ -794,6 +796,523 @@ pub fn run_proc_pipeline(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
     format_ok_line(
         result_buf,
         b"proc_pipeline",
+        vcpus,
+        dt_ns,
+        dt_cyc,
+        total_pipes as u64,
+        (total_pipes as u64) * PIPELINE_STREAM_BYTES,
+        0,
+        digest_xor,
+        cpu_mask,
+        None,
+    )
+}
+
+// ── 3b. proc_pipeline_exec: 48 vfork+execve+exit cycles, zero pipe I/O ──
+
+static PE_DIGEST: AtomicU64 = AtomicU64::new(0);
+
+pub fn run_stage_noop_child(seed: u64) -> ! {
+    let cpu = current_cpu(MAX_VCPUS) & 0x7;
+    let tag = (mix64(seed) & 0x7) as u32;
+    exit_process(192 + ((tag << 3) | cpu) as i32)
+}
+
+extern "C" fn pe_launcher_entry(slot: usize) -> ! {
+    let vcpus = PP_VCPUS.load(Ordering::Acquire);
+    PP_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+
+    let stage_seed = PP_SEED[slot].load(Ordering::Acquire);
+    let want_tag = (mix64(stage_seed) & 0x7) as i32;
+
+    match spawn_vfork_execve(
+        &PP_VFORK_STACKS[slot],
+        SELF_EXE,
+        -1,
+        -1,
+        b"--stage-noop\0",
+        Some(stage_seed),
+        None,
+    ) {
+        Ok(pid) => match waitpid_exact(pid) {
+            Ok(code) if (192..=255).contains(&code) && (((code - 192) >> 3) & 0x7) == want_tag => {
+                let child_cpu = ((code - 192) & 0x7) as u32;
+                if vcpus > 1 {
+                    PP_CPUS.fetch_or(1u32 << child_cpu, Ordering::AcqRel);
+                }
+                PE_DIGEST.fetch_xor(
+                    mix64(stage_seed ^ 0xecec_5eed_0000_0048),
+                    Ordering::AcqRel,
+                );
+            }
+            Ok(code) => {
+                let _ = PP_ERR.compare_exchange(
+                    0,
+                    0x8300 | (code as u64),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            Err(err) => {
+                let _ = PP_ERR.compare_exchange(
+                    0,
+                    0x8400 | (err as u64),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        },
+        Err(err) => {
+            let _ = PP_ERR.compare_exchange(
+                0,
+                0x8500 | (err as u64),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    PP_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+    exit_thread(0)
+}
+
+pub fn run_proc_pipeline_exec(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
+    let (a0, a1) = split_ws(args);
+    let Some(vcpus_u64) = parse_u64(a0) else {
+        return (30, 0);
+    };
+    let total_pipes = parse_u64(a1).unwrap_or(16) as usize;
+    let vcpus = vcpus_u64 as usize;
+    if !(1..=MAX_VCPUS).contains(&vcpus) || total_pipes == 0 {
+        return (31, 0);
+    }
+
+    let max_wave_pipes = vcpus.min(MAX_PIPES);
+    PP_VCPUS.store(vcpus, Ordering::Release);
+    PP_CPUS.store(0, Ordering::Release);
+    PP_ERR.store(0, Ordering::Release);
+    PE_DIGEST.store(0, Ordering::Release);
+
+    let t0_ns = clock_monotonic_ns();
+    let t0_cyc = rdtsc_ordered();
+
+    let mut base_pipe = 0usize;
+    while base_pipe < total_pipes {
+        let pipes_per_wave = (total_pipes - base_pipe).min(max_wave_pipes);
+        let slots = pipes_per_wave * 3;
+
+        let mut p = 0usize;
+        while p < pipes_per_wave {
+            let pipe_seed = ((base_pipe + p + 1) as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+            let mut k = 0usize;
+            while k < 3 {
+                let stage_seed =
+                    mix64(pipe_seed ^ ((k as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+                PP_SEED[p * 3 + k].store(stage_seed, Ordering::Release);
+                k += 1;
+            }
+            p += 1;
+        }
+
+        let mut s = 0usize;
+        while s < slots {
+            if !spawn_thread(
+                &PP_STACKS[s],
+                &PP_PTIDS[s],
+                &PP_CTIDS[s],
+                pe_launcher_entry,
+                s,
+            ) {
+                let mut j = 0;
+                while j < s {
+                    join_thread(&PP_CTIDS[j]);
+                    j += 1;
+                }
+                return (35, 0);
+            }
+            s += 1;
+        }
+
+        s = 0;
+        while s < slots {
+            join_thread(&PP_CTIDS[s]);
+            s += 1;
+        }
+
+        if PP_ERR.load(Ordering::Acquire) != 0 {
+            return (36, 0);
+        }
+        base_pipe += pipes_per_wave;
+    }
+
+    let dt_cyc = rdtsc_ordered().saturating_sub(t0_cyc);
+    let dt_ns = clock_monotonic_ns().saturating_sub(t0_ns);
+    let total_execs = (total_pipes * 3) as u64;
+
+    format_ok_line(
+        result_buf,
+        b"proc_pipeline_exec",
+        vcpus,
+        dt_ns,
+        dt_cyc,
+        total_execs,
+        0,
+        0,
+        PE_DIGEST.load(Ordering::Acquire),
+        PP_CPUS.load(Ordering::Acquire),
+        None,
+    )
+}
+
+// ── 3c. proc_pipeline_pipe: 16 persistent 3-stage pipelines, zero vfork/execve in timed window ──
+
+static PPIPE_ACTIVE_PIPES: AtomicUsize = AtomicUsize::new(0);
+static PPIPE_ACTIVE_VCPUS: AtomicUsize = AtomicUsize::new(0);
+static PPIPE_CMD_WR: [AtomicI32; MAX_PERSIST_PIPES] =
+    [const { AtomicI32::new(-1) }; MAX_PERSIST_PIPES];
+static PPIPE_OUT_RD: [AtomicI32; MAX_PERSIST_PIPES] =
+    [const { AtomicI32::new(-1) }; MAX_PERSIST_PIPES];
+static PPIPE_PIDS: [AtomicI32; MAX_PERSIST_SLOTS] =
+    [const { AtomicI32::new(0) }; MAX_PERSIST_SLOTS];
+
+pub fn run_stage_emit_loop_child() -> ! {
+    let mut cmd = [0u8; 16];
+    let mut chunk = [0u8; 512];
+    loop {
+        if !read_exact(0, &mut cmd) {
+            exit_process(0);
+        }
+        let seed = u64::from_le_bytes([
+            cmd[0], cmd[1], cmd[2], cmd[3], cmd[4], cmd[5], cmd[6], cmd[7],
+        ]);
+        let nbytes = u64::from_le_bytes([
+            cmd[8], cmd[9], cmd[10], cmd[11], cmd[12], cmd[13], cmd[14], cmd[15],
+        ]);
+        let cpu_mask = 1u32 << current_cpu(MAX_VCPUS);
+        let mut hdr = [0u8; 20];
+        hdr[0..8].copy_from_slice(&seed.to_le_bytes());
+        hdr[8..16].copy_from_slice(&nbytes.to_le_bytes());
+        hdr[16..20].copy_from_slice(&cpu_mask.to_le_bytes());
+        if !write_all(1, &hdr) {
+            exit_process(50);
+        }
+        let mut rng = seed;
+        let mut sent = 0u64;
+        while sent < nbytes {
+            let want = ((nbytes - sent) as usize).min(chunk.len());
+            let mut pos = 0usize;
+            while pos < want {
+                let word = xorshift64(&mut rng).to_le_bytes();
+                let take = (want - pos).min(8);
+                chunk[pos..pos + take].copy_from_slice(&word[..take]);
+                pos += take;
+            }
+            if !write_all(1, &chunk[..want]) {
+                exit_process(51);
+            }
+            sent += want as u64;
+        }
+    }
+}
+
+pub fn run_stage_transform_loop_child() -> ! {
+    let mut hdr_in = [0u8; 20];
+    let mut chunk = [0u8; 512];
+    loop {
+        if !read_exact(0, &mut hdr_in) {
+            exit_process(0);
+        }
+        let seed = u64::from_le_bytes([
+            hdr_in[0], hdr_in[1], hdr_in[2], hdr_in[3], hdr_in[4], hdr_in[5], hdr_in[6], hdr_in[7],
+        ]);
+        let nbytes = u64::from_le_bytes([
+            hdr_in[8], hdr_in[9], hdr_in[10], hdr_in[11], hdr_in[12], hdr_in[13], hdr_in[14],
+            hdr_in[15],
+        ]);
+        let prev_cpus = u32::from_le_bytes([hdr_in[16], hdr_in[17], hdr_in[18], hdr_in[19]]);
+        let cpu_mask = prev_cpus | (1u32 << current_cpu(MAX_VCPUS));
+        let mut hdr_out = [0u8; 12];
+        hdr_out[0..8].copy_from_slice(&nbytes.to_le_bytes());
+        hdr_out[8..12].copy_from_slice(&cpu_mask.to_le_bytes());
+        if !write_all(1, &hdr_out) {
+            exit_process(53);
+        }
+        let mut idx = 0u64;
+        while idx < nbytes {
+            let want = ((nbytes - idx) as usize).min(chunk.len());
+            let n = read_some(0, &mut chunk[..want]);
+            if n <= 0 {
+                exit_process(52);
+            }
+            let n = n as usize;
+            let mut i = 0usize;
+            while i < n {
+                chunk[i] = transform_byte(chunk[i], seed, idx);
+                idx += 1;
+                i += 1;
+            }
+            if !write_all(1, &chunk[..n]) {
+                exit_process(53);
+            }
+        }
+    }
+}
+
+pub fn run_stage_verify_loop_child() -> ! {
+    let mut hdr_in = [0u8; 12];
+    let mut chunk = [0u8; 512];
+    loop {
+        if !read_exact(0, &mut hdr_in) {
+            exit_process(0);
+        }
+        let nbytes = u64::from_le_bytes([
+            hdr_in[0], hdr_in[1], hdr_in[2], hdr_in[3], hdr_in[4], hdr_in[5], hdr_in[6], hdr_in[7],
+        ]);
+        let prev_cpus = u32::from_le_bytes([hdr_in[8], hdr_in[9], hdr_in[10], hdr_in[11]]);
+        let mut cpu_mask = prev_cpus | (1u32 << current_cpu(MAX_VCPUS));
+        let mut total_bytes = 0u64;
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        while total_bytes < nbytes {
+            let want = ((nbytes - total_bytes) as usize).min(chunk.len());
+            let n = read_some(0, &mut chunk[..want]);
+            if n <= 0 {
+                exit_process(54);
+            }
+            let n = n as usize;
+            let mut i = 0usize;
+            while i < n {
+                hash ^= u64::from(chunk[i]);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                i += 1;
+            }
+            total_bytes += n as u64;
+        }
+        cpu_mask |= 1u32 << current_cpu(MAX_VCPUS);
+        let mut out = [0u8; 20];
+        out[0..8].copy_from_slice(&total_bytes.to_le_bytes());
+        out[8..16].copy_from_slice(&hash.to_le_bytes());
+        out[16..20].copy_from_slice(&cpu_mask.to_le_bytes());
+        if !write_all(1, &out) {
+            exit_process(55);
+        }
+    }
+}
+
+fn teardown_persistent_pipelines() {
+    let mut p = 0usize;
+    while p < MAX_PERSIST_PIPES {
+        let cmd_fd = PPIPE_CMD_WR[p].swap(-1, Ordering::AcqRel);
+        if cmd_fd >= 0 {
+            let _ = close_fd(cmd_fd as usize);
+        }
+        let out_fd = PPIPE_OUT_RD[p].swap(-1, Ordering::AcqRel);
+        if out_fd >= 0 {
+            let _ = close_fd(out_fd as usize);
+        }
+        p += 1;
+    }
+    let mut s = 0usize;
+    while s < MAX_PERSIST_SLOTS {
+        let pid = PPIPE_PIDS[s].swap(0, Ordering::AcqRel);
+        if pid > 0 {
+            let _ = waitpid_exact(pid);
+        }
+        s += 1;
+    }
+    PPIPE_ACTIVE_PIPES.store(0, Ordering::Release);
+    PPIPE_ACTIVE_VCPUS.store(0, Ordering::Release);
+}
+
+fn ensure_persistent_pipelines(vcpus: usize, total_pipes: usize) -> bool {
+    if PPIPE_ACTIVE_PIPES.load(Ordering::Acquire) == total_pipes
+        && PPIPE_ACTIVE_VCPUS.load(Ordering::Acquire) == vcpus
+    {
+        return true;
+    }
+    teardown_persistent_pipelines();
+
+    let mut p = 0usize;
+    while p < total_pipes {
+        let mut p_cmd = [-1i32; 2];
+        let mut p_ab = [-1i32; 2];
+        let mut p_bc = [-1i32; 2];
+        let mut p_out = [-1i32; 2];
+        if pipe2_cloexec(&mut p_cmd) < 0
+            || pipe2_cloexec(&mut p_ab) < 0
+            || pipe2_cloexec(&mut p_bc) < 0
+            || pipe2_cloexec(&mut p_out) < 0
+        {
+            for fd in [
+                p_cmd[0], p_cmd[1], p_ab[0], p_ab[1], p_bc[0], p_bc[1], p_out[0], p_out[1],
+            ] {
+                if fd >= 0 {
+                    let _ = close_fd(fd as usize);
+                }
+            }
+            teardown_persistent_pipelines();
+            return false;
+        }
+
+        let r0 = spawn_vfork_execve(
+            &PP_VFORK_STACKS[0],
+            SELF_EXE,
+            p_cmd[0],
+            p_ab[1],
+            b"--stage-emit-loop\0",
+            None,
+            None,
+        );
+        if let Ok(pid0) = r0 {
+            PPIPE_PIDS[p * 3].store(pid0, Ordering::Release);
+        }
+        let r1 = if r0.is_ok() {
+            spawn_vfork_execve(
+                &PP_VFORK_STACKS[0],
+                SELF_EXE,
+                p_ab[0],
+                p_bc[1],
+                b"--stage-transform-loop\0",
+                None,
+                None,
+            )
+        } else {
+            Err(1)
+        };
+        if let Ok(pid1) = r1 {
+            PPIPE_PIDS[p * 3 + 1].store(pid1, Ordering::Release);
+        }
+        let r2 = if r1.is_ok() {
+            spawn_vfork_execve(
+                &PP_VFORK_STACKS[0],
+                SELF_EXE,
+                p_bc[0],
+                p_out[1],
+                b"--stage-verify-loop\0",
+                None,
+                None,
+            )
+        } else {
+            Err(1)
+        };
+        if let Ok(pid2) = r2 {
+            PPIPE_PIDS[p * 3 + 2].store(pid2, Ordering::Release);
+        }
+
+        let _ = close_fd(p_cmd[0] as usize);
+        let _ = close_fd(p_ab[0] as usize);
+        let _ = close_fd(p_ab[1] as usize);
+        let _ = close_fd(p_bc[0] as usize);
+        let _ = close_fd(p_bc[1] as usize);
+        let _ = close_fd(p_out[1] as usize);
+
+        PPIPE_CMD_WR[p].store(p_cmd[1], Ordering::Release);
+        PPIPE_OUT_RD[p].store(p_out[0], Ordering::Release);
+
+        if r2.is_err() {
+            teardown_persistent_pipelines();
+            return false;
+        }
+        p += 1;
+    }
+
+    PPIPE_ACTIVE_PIPES.store(total_pipes, Ordering::Release);
+    PPIPE_ACTIVE_VCPUS.store(vcpus, Ordering::Release);
+    true
+}
+
+pub fn run_proc_pipeline_pipe(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
+    let (a0, a1) = split_ws(args);
+    let Some(vcpus_u64) = parse_u64(a0) else {
+        return (30, 0);
+    };
+    let total_pipes = parse_u64(a1).unwrap_or(16) as usize;
+    let vcpus = vcpus_u64 as usize;
+    if !(1..=MAX_VCPUS).contains(&vcpus) || total_pipes == 0 || total_pipes > MAX_PERSIST_PIPES {
+        return (31, 0);
+    }
+
+    if !ensure_persistent_pipelines(vcpus, total_pipes) {
+        return (37, 0);
+    }
+
+    let max_wave_pipes = vcpus.min(MAX_PIPES);
+    let mut digest_xor = 0u64;
+    let mut cpu_mask = 1u32 << current_cpu(vcpus);
+
+    let t0_ns = clock_monotonic_ns();
+    let t0_cyc = rdtsc_ordered();
+
+    let mut base_pipe = 0usize;
+    while base_pipe < total_pipes {
+        let pipes_per_wave = (total_pipes - base_pipe).min(max_wave_pipes);
+        let mut seeds = [0u64; MAX_PIPES];
+
+        let mut p = 0usize;
+        while p < pipes_per_wave {
+            let pipe_idx = base_pipe + p;
+            let seed = ((pipe_idx + 1) as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+            seeds[p] = seed;
+            let cmd_fd = PPIPE_CMD_WR[pipe_idx].load(Ordering::Acquire);
+            let mut req = [0u8; 16];
+            req[0..8].copy_from_slice(&seed.to_le_bytes());
+            req[8..16].copy_from_slice(&PIPELINE_STREAM_BYTES.to_le_bytes());
+            if cmd_fd < 0 || !write_all(cmd_fd as usize, &req) {
+                teardown_persistent_pipelines();
+                return (38, 0);
+            }
+            p += 1;
+        }
+
+        p = 0;
+        let mut wave_failed = false;
+        while p < pipes_per_wave {
+            let pipe_idx = base_pipe + p;
+            let out_fd = PPIPE_OUT_RD[pipe_idx].load(Ordering::Acquire);
+            let mut summary = [0u8; 20];
+            if out_fd >= 0 && read_exact(out_fd as usize, &mut summary) {
+                let got_bytes = u64::from_le_bytes([
+                    summary[0], summary[1], summary[2], summary[3], summary[4], summary[5],
+                    summary[6], summary[7],
+                ]);
+                let got_fnv = u64::from_le_bytes([
+                    summary[8],
+                    summary[9],
+                    summary[10],
+                    summary[11],
+                    summary[12],
+                    summary[13],
+                    summary[14],
+                    summary[15],
+                ]);
+                let got_cpus =
+                    u32::from_le_bytes([summary[16], summary[17], summary[18], summary[19]]);
+                let want_fnv = expected_pipeline_fnv(seeds[p], PIPELINE_STREAM_BYTES);
+                if got_bytes != PIPELINE_STREAM_BYTES || got_fnv != want_fnv {
+                    wave_failed = true;
+                } else {
+                    digest_xor ^= mix64(got_fnv ^ seeds[p]);
+                    cpu_mask |= if vcpus == 1 { 1 } else { got_cpus };
+                }
+            } else {
+                wave_failed = true;
+            }
+            p += 1;
+        }
+
+        if wave_failed {
+            teardown_persistent_pipelines();
+            return (39, 0);
+        }
+        base_pipe += pipes_per_wave;
+    }
+
+    let dt_cyc = rdtsc_ordered().saturating_sub(t0_cyc);
+    let dt_ns = clock_monotonic_ns().saturating_sub(t0_ns);
+    cpu_mask |= 1u32 << current_cpu(vcpus);
+
+    format_ok_line(
+        result_buf,
+        b"proc_pipeline_pipe",
         vcpus,
         dt_ns,
         dt_cyc,

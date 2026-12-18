@@ -40,6 +40,8 @@ pub enum SuiteSelector {
     Compute,
     Skew,
     Pipeline,
+    PipelineExec,
+    PipelinePipe,
     HostIo,
     Net,
     Move,
@@ -54,6 +56,8 @@ impl SuiteSelector {
             "compute" => Ok(Self::Compute),
             "skew" => Ok(Self::Skew),
             "pipeline" => Ok(Self::Pipeline),
+            "pipeline-exec" | "pipeline_exec" | "pipelineexec" => Ok(Self::PipelineExec),
+            "pipeline-pipe" | "pipeline_pipe" | "pipelinepipe" => Ok(Self::PipelinePipe),
             "hostio" | "host-io" | "host_io" => Ok(Self::HostIo),
             "net" | "hostnet" => Ok(Self::Net),
             "move" => Ok(Self::Move),
@@ -61,7 +65,7 @@ impl SuiteSelector {
             "python-boot" | "pythonboot" | "python_boot" => Ok(Self::PythonBoot),
             other => bail!(
                 "unknown --suite {other:?}; expected one of: \
-                 all|compute|skew|pipeline|hostio|net|move|idle-step|python-boot"
+                 all|compute|skew|pipeline|pipeline-exec|pipeline-pipe|hostio|net|move|idle-step|python-boot"
             ),
         }
     }
@@ -399,6 +403,11 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
 
     let run_compute = has_suite(SuiteSelector::Compute);
     let run_skew = has_suite(SuiteSelector::Skew);
+    // `pipeline-exec` and `pipeline-pipe` are opt-in diagnostic controls
+    // isolating the two halves of `pipeline`; `--suite all` preserves the
+    // canonical showcase suite set unchanged.
+    let run_pipeline_exec = cfg.suites.contains(&SuiteSelector::PipelineExec);
+    let run_pipeline_pipe = cfg.suites.contains(&SuiteSelector::PipelinePipe);
     let run_pipeline = has_suite(SuiteSelector::Pipeline);
     let run_hostio = has_suite(SuiteSelector::HostIo);
     let run_net = has_suite(SuiteSelector::Net);
@@ -442,6 +451,42 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
                 "compute_skewed",
                 |vcpus| format!("{vcpus} 8"),
                 "Mops/s",
+                true,
+                None,
+                None,
+            )
+            .await?,
+        );
+    }
+
+    if run_pipeline_exec {
+        cells.extend(
+            run_standard_suite(
+                cfg,
+                &initrd_path,
+                &sealed_showcase,
+                "pipeline-exec",
+                "proc_pipeline_exec",
+                |vcpus| format!("{vcpus} 16"),
+                "execs/s",
+                true,
+                None,
+                None,
+            )
+            .await?,
+        );
+    }
+
+    if run_pipeline_pipe {
+        cells.extend(
+            run_standard_suite(
+                cfg,
+                &initrd_path,
+                &sealed_showcase,
+                "pipeline-pipe",
+                "proc_pipeline_pipe",
+                |vcpus| format!("{vcpus} 16"),
+                "pipelines/s",
                 true,
                 None,
                 None,
@@ -1686,6 +1731,14 @@ mod tests {
         assert_eq!(
             SuiteSelector::parse_list("idle-step,skew").unwrap(),
             vec![SuiteSelector::IdleStep, SuiteSelector::Skew]
+        );
+        assert_eq!(
+            SuiteSelector::parse_list("pipeline-exec,pipeline-pipe,pipeline").unwrap(),
+            vec![
+                SuiteSelector::PipelineExec,
+                SuiteSelector::PipelinePipe,
+                SuiteSelector::Pipeline,
+            ]
         );
         assert_eq!(
             SuiteSelector::parse_list("all").unwrap(),

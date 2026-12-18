@@ -169,6 +169,8 @@ fn dispatch_command(
         b"compute_balanced" => workloads::run_compute_balanced(args, result_buf),
         b"compute_skewed" => workloads::run_compute_skewed(args, result_buf),
         b"proc_pipeline" => workloads::run_proc_pipeline(args, result_buf),
+        b"proc_pipeline_exec" => workloads::run_proc_pipeline_exec(args, result_buf),
+        b"proc_pipeline_pipe" => workloads::run_proc_pipeline_pipe(args, result_buf),
         b"host_io" => workloads::run_host_io(hlcall_fd, args, result_buf),
         b"host_net" => workloads::run_host_net(args, result_buf),
         b"stateful_step" => workloads::run_stateful_step(args, result_buf),
@@ -217,6 +219,21 @@ extern "C" fn guest_entry(base: usize, dyn_ptr: *const Elf64Dyn, orig_sp: *const
             }
             if flag == b"--stage-verify" {
                 workloads::run_stage_verify_child();
+            }
+            if flag == b"--stage-noop" && argc >= 3 {
+                let Some(seed) = parse_u64(unsafe { cstr_bytes(*argv.add(2)) }) else {
+                    exit_process(61);
+                };
+                workloads::run_stage_noop_child(seed);
+            }
+            if flag == b"--stage-emit-loop" {
+                workloads::run_stage_emit_loop_child();
+            }
+            if flag == b"--stage-transform-loop" {
+                workloads::run_stage_transform_loop_child();
+            }
+            if flag == b"--stage-verify-loop" {
+                workloads::run_stage_verify_loop_child();
             }
         }
     }
