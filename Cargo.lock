@@ -790,7 +790,7 @@ dependencies = [
 [[package]]
 name = "hyperlight-unikraft"
 version = "0.22.0"
-source = "git+https://github.com/devigned/hyperlight-unikraft.git?rev=c6330e795768ef4873e43b24180051f0ef202fb4#c6330e795768ef4873e43b24180051f0ef202fb4"
+source = "git+https://github.com/devigned/hyperlight-unikraft.git?rev=cb8a6fb75fb50e72a8826882215dce138a510664#cb8a6fb75fb50e72a8826882215dce138a510664"
 dependencies = [
  "anyhow",
  "cap-fs-ext",
