@@ -53,7 +53,7 @@ Apple Silicon `Hypervisor.framework` (`HVF`), paired with
    Untimed-parked APs remain asleep across quiescent host turns (`8 / 24 / 56`
    `Dormant AP Epochs` on `2 / 4 / 8`-vCPU `idle-step`), holding `idle-step` to
    `8` VM exits across `8` steps (`1.0` exit/step) at `0.008 ms` (`1`v) and
-   `0.015–0.017 ms` (`2, 4, 8`v), with `3.05 ms` (`1`v) and `6.10–7.20 ms`
+   `0.015–0.018 ms` (`2, 4, 8`v), with `2.77 ms` (`1`v) and `5.74–6.54 ms`
    (`2, 4, 8`v) cold native VM startup.
 4. **Immediate SMP `hl_async_enqueue` `hostio`, Concurrent `hostsock`, & Work Stealing:**
    Immediate SMP `hl_async_enqueue` flush, busy-BSP syscall-exit draining, and

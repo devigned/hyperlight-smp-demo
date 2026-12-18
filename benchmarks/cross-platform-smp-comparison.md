@@ -91,7 +91,7 @@ of the same `#![no_std]` guest source (`6d4652eb…`, `60,192` B) on `elfloader`
 4. **Quiescent Step Cost & Dormant-AP Elision (`idle-step`):** Every backend
    records `8` `VM Exits` across `8` quiescent steps (`1.0` exit/step) and
    elides `8 / 24 / 56` `Dormant AP Epochs` at `2 / 4 / 8` vCPUs:
-   `0.008–0.017 ms` (HVF), `0.021–0.030 ms` (KVM), `0.039–0.044 ms` (MSHV), and
+   `0.008–0.018 ms` (HVF), `0.021–0.030 ms` (KVM), `0.039–0.044 ms` (MSHV), and
    `0.053–0.098 ms` (WHP).
 5. **Cold Partition Startup, Stage-2 Pre-Faulting, & Live Move (`idle-step`, `python-boot`, & `move`):**
    On identical Xeon silicon, `2 MiB` THP `SealedKvmSmpInitrd` +
@@ -104,11 +104,11 @@ of the same `#![no_std]` guest source (`6d4652eb…`, `60,192` B) on `elfloader`
    native `idle-step` VMs in `66.97–74.78 ms` and `1`v `python-boot` in
    `289.53 ms` (`min` `286.13–450.20 ms` across `1–8`v; multi-VP p50 reflects
    concurrent Windows Defender scanning on temporary CPIO files). `macOS HVF`
-   boots native SMP VMs in `3.05–7.20 ms` and `70.3 MiB` `arm64` CPython in
+   boots native SMP VMs in `2.77–6.54 ms` and `70.3 MiB` `arm64` CPython in
    `112.48–135.68 ms`.
 6. **Type-2 vs. Type-1 Host CPU Accounting:** On Linux (`KVM`, `MSHV`) and macOS
    (`HVF`), `getrusage(RUSAGE_SELF)` bills guest vCPU execution to the host
-   process (`~100%` per active vCPU, `671.6%–760.0%` across `8`-vCPU `compute`
+   process (`~100%` per active vCPU, `654.7%–760.0%` across `8`-vCPU `compute`
    and `skew`). Under Windows Hyper-V (`WHP`), `GetProcessTimes` counts
    `15.625 ms` root-partition ticks and excludes uninterrupted child-partition
    VP time inside `HvCallDispatchVp` (`0.0–5.9%` on `compute`, vs.
