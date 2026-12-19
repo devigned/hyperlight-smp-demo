@@ -97,8 +97,9 @@ or guest instrumentation overhead:
    `io_exits`, `mmio_exits`, `irq_exits`, `signal_exits`, `tlb_flush`,
    `halt_exits`, `irq_injections`, `pf_fixed`, `remote_tlb_flush`).
 
-For `move` and Linux `python-boot`, `LifecycleTelemetry` records `startup_ms`,
-`capture_ms`, `resume_inplace_ms`, `restore_cold_ms`, `move_inplace_ms`, and
+For `move` and multi-vCPU `python-boot` (on Linux KVM, Linux MSHV, and macOS
+HVF), `LifecycleTelemetry` records `startup_ms`, `capture_ms`,
+`resume_inplace_ms`, `restore_cold_ms`, `move_inplace_ms`, and
 `PausedMachine::serialized_byte_sizes()`.
 
 ## Building and Running
@@ -189,17 +190,17 @@ Compare a candidate run against a saved baseline:
   [`benchmarks/cross-platform-smp-comparison.md`](benchmarks/cross-platform-smp-comparison.md)
 - **Linux `x86-64` KVM (`1, 2, 4, 8` vCPUs, 31 cells):**
   [`benchmarks/kvm-smp-report.md`](benchmarks/kvm-smp-report.md)
-- **Linux `x86-64` MSHV (`1, 2, 4, 8` vCPUs, 28 cells):**
+- **Linux `x86-64` MSHV (`1, 2, 4, 8` vCPUs, 31 cells):**
   [`benchmarks/mshv-smp-report.md`](benchmarks/mshv-smp-report.md)
 - **Windows `x86-64` WHP (`1, 2, 4, 8` vCPUs, 28 cells):**
   [`benchmarks/windows-whp-smp-report.md`](benchmarks/windows-whp-smp-report.md)
-- **macOS Apple Silicon `Hypervisor.framework` (`1, 2, 4, 8` vCPUs, 28 cells):**
+- **macOS Apple Silicon `Hypervisor.framework` (`1, 2, 4, 8` vCPUs, 31 cells):**
   [`benchmarks/macos-hvf-smp-report.md`](benchmarks/macos-hvf-smp-report.md)
 
 ## Dependencies
 
 Pinned upstream revisions:
-- `devigned/hyperlight-unikraft` (`c7f08785320d9fc28dee4314df007b58009cb6b8`)
-- `devigned/hyperlight` (`96eced2d47ebf8904e1bcb3121536b0b4efb8407`)
-- `devigned/unikraft` (`99dd4295300daddb532731d89119027178332496`)
+- `devigned/hyperlight-unikraft` (`153292cc27269c15ccbcae591b20fe1c1c1c4bb4`)
+- `devigned/hyperlight` (`87f10b19514e6131e6b73c07e2ba8ca88f106adf`)
+- `devigned/unikraft` (`f432a512131c923422a7addca599a05fcc8a136d`)
 - `devigned/app-elfloader` (`3882accb0891d2afbe7a700eb5c12d41712f961c`)
