@@ -44,6 +44,8 @@ const SYS_SENDTO: usize = 44;
 #[cfg(target_arch = "x86_64")]
 const SYS_RECVFROM: usize = 45;
 #[cfg(target_arch = "x86_64")]
+const SYS_SETSOCKOPT: usize = 54;
+#[cfg(target_arch = "x86_64")]
 const SYS_CLONE: usize = 56;
 #[cfg(target_arch = "x86_64")]
 const SYS_EXECVE: usize = 59;
@@ -60,12 +62,24 @@ const SYS_CLOCK_GETTIME: usize = 228;
 #[cfg(target_arch = "x86_64")]
 const SYS_EXIT_GROUP: usize = 231;
 #[cfg(target_arch = "x86_64")]
+const SYS_EPOLL_CTL: usize = 233;
+#[cfg(target_arch = "x86_64")]
 const SYS_OPENAT: usize = 257;
+#[cfg(target_arch = "x86_64")]
+const SYS_EPOLL_PWAIT: usize = 281;
+#[cfg(target_arch = "x86_64")]
+const SYS_EPOLL_CREATE1: usize = 291;
 #[cfg(target_arch = "x86_64")]
 const SYS_DUP3: usize = 292;
 #[cfg(target_arch = "x86_64")]
 const SYS_PIPE2: usize = 293;
 
+#[cfg(target_arch = "aarch64")]
+const SYS_EPOLL_CREATE1: usize = 20;
+#[cfg(target_arch = "aarch64")]
+const SYS_EPOLL_CTL: usize = 21;
+#[cfg(target_arch = "aarch64")]
+const SYS_EPOLL_PWAIT: usize = 22;
 #[cfg(target_arch = "aarch64")]
 const SYS_DUP3: usize = 24;
 #[cfg(target_arch = "aarch64")]
@@ -105,6 +119,8 @@ const SYS_SENDTO: usize = 206;
 #[cfg(target_arch = "aarch64")]
 const SYS_RECVFROM: usize = 207;
 #[cfg(target_arch = "aarch64")]
+const SYS_SETSOCKOPT: usize = 208;
+#[cfg(target_arch = "aarch64")]
 const SYS_MUNMAP: usize = 215;
 #[cfg(target_arch = "aarch64")]
 const SYS_CLONE: usize = 220;
@@ -123,7 +139,7 @@ const O_RDWR: usize = 2;
 const O_CLOEXEC: usize = 0o200_0000;
 pub const EINTR: isize = -4;
 pub const EIO: isize = -5;
-const EAGAIN: isize = -11;
+pub const EAGAIN: isize = -11;
 const SIGCHLD: usize = 17;
 
 const CLOCK_MONOTONIC: usize = 1;
@@ -163,6 +179,14 @@ const THREAD_FLAGS: usize = CLONE_VM
 pub const AF_INET: u16 = 2;
 pub const SOCK_STREAM: usize = 1;
 pub const SOCK_DGRAM: usize = 2;
+const IPPROTO_TCP: usize = 6;
+const TCP_NODELAY: usize = 1;
+const MSG_DONTWAIT: usize = 0x40;
+
+const EPOLL_CTL_ADD: usize = 1;
+const EPOLLIN: u32 = 0x0001;
+const EPOLLERR: u32 = 0x0008;
+const EPOLLHUP: u32 = 0x0010;
 
 pub const HLCALL_IOC_MAXLEN: usize = 0x8008_4801;
 const HLCALL_IOC_HOSTCALL: usize = 0xc038_4803;
@@ -858,6 +882,22 @@ pub fn tcp_socket() -> Result<usize, isize> {
     if rc < 0 { Err(rc) } else { Ok(rc as usize) }
 }
 
+pub fn tcp_set_nodelay(fd: usize) -> Result<(), isize> {
+    let one: i32 = 1;
+    let rc = unsafe {
+        sc6(
+            SYS_SETSOCKOPT,
+            fd,
+            IPPROTO_TCP,
+            TCP_NODELAY,
+            (&one as *const i32) as usize,
+            core::mem::size_of::<i32>(),
+            0,
+        )
+    };
+    if rc < 0 { Err(rc) } else { Ok(()) }
+}
+
 pub fn tcp_connect(fd: usize, addr: &SockaddrIn) -> Result<(), isize> {
     loop {
         let rc = unsafe {
@@ -873,6 +913,104 @@ pub fn tcp_connect(fd: usize, addr: &SockaddrIn) -> Result<(), isize> {
         }
         if rc < 0 {
             return Err(rc);
+        }
+        return Ok(());
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C, packed)]
+struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+struct EpollEvent {
+    events: u32,
+    _pad: u32,
+    data: u64,
+}
+
+pub fn tcp_recv_dontwait(fd: usize, buf: &mut [u8]) -> Result<usize, isize> {
+    loop {
+        let rc = unsafe {
+            sc6(
+                SYS_RECVFROM,
+                fd,
+                buf.as_mut_ptr() as usize,
+                buf.len(),
+                MSG_DONTWAIT,
+                0,
+                0,
+            )
+        };
+        if rc == EINTR {
+            continue;
+        }
+        if rc < 0 {
+            return Err(rc);
+        }
+        return Ok(rc as usize);
+    }
+}
+
+pub fn epoll_create1_cloexec() -> Result<usize, isize> {
+    let rc = unsafe { sc1(SYS_EPOLL_CREATE1, O_CLOEXEC) };
+    if rc < 0 { Err(rc) } else { Ok(rc as usize) }
+}
+
+pub fn epoll_ctl_add_in(epfd: usize, fd: usize) -> Result<(), isize> {
+    #[cfg(target_arch = "x86_64")]
+    let mut ev = EpollEvent {
+        events: EPOLLIN | EPOLLERR | EPOLLHUP,
+        data: fd as u64,
+    };
+    #[cfg(target_arch = "aarch64")]
+    let mut ev = EpollEvent {
+        events: EPOLLIN | EPOLLERR | EPOLLHUP,
+        _pad: 0,
+        data: fd as u64,
+    };
+    let rc = unsafe {
+        sc4(
+            SYS_EPOLL_CTL,
+            epfd,
+            EPOLL_CTL_ADD,
+            fd,
+            (&raw mut ev) as usize,
+        )
+    };
+    if rc < 0 { Err(rc) } else { Ok(()) }
+}
+
+pub fn epoll_wait_in(epfd: usize, timeout_ms: isize) -> Result<(), isize> {
+    #[cfg(target_arch = "x86_64")]
+    let mut ev = EpollEvent { events: 0, data: 0 };
+    #[cfg(target_arch = "aarch64")]
+    let mut ev = EpollEvent {
+        events: 0,
+        _pad: 0,
+        data: 0,
+    };
+    loop {
+        let rc = unsafe {
+            sc6(
+                SYS_EPOLL_PWAIT,
+                epfd,
+                (&raw mut ev) as usize,
+                1,
+                timeout_ms as usize,
+                0,
+                8,
+            )
+        };
+        if rc == EINTR {
+            continue;
+        }
+        if rc <= 0 {
+            return Err(if rc == 0 { EAGAIN } else { rc });
         }
         return Ok(());
     }

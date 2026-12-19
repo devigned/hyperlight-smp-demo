@@ -48,6 +48,7 @@ pub enum SuiteSelector {
     HostIo,
     Net,
     NetTcp,
+    NetTcpPingpong,
     Move,
     SnapshotRestore,
     IdleStep,
@@ -68,6 +69,7 @@ impl SuiteSelector {
             "hostio" | "host-io" | "host_io" => Ok(Self::HostIo),
             "net" | "hostnet" => Ok(Self::Net),
             "net-tcp" | "net_tcp" | "nettcp" => Ok(Self::NetTcp),
+            "net-tcp-pingpong" | "net_tcp_pingpong" | "nettcppingpong" => Ok(Self::NetTcpPingpong),
             "move" => Ok(Self::Move),
             "snapshot-restore" | "snapshot_restore" | "snapshotrestore" => {
                 Ok(Self::SnapshotRestore)
@@ -76,7 +78,7 @@ impl SuiteSelector {
             "python-boot" | "pythonboot" | "python_boot" => Ok(Self::PythonBoot),
             other => bail!(
                 "unknown --suite {other:?}; expected one of: \
-                 all|compute|skew|mem|futex|pipeline|pipeline-exec|pipeline-pipe|hostio|net|net-tcp|move|snapshot-restore|idle-step|python-boot"
+                 all|compute|skew|mem|futex|pipeline|pipeline-exec|pipeline-pipe|hostio|net|net-tcp|net-tcp-pingpong|move|snapshot-restore|idle-step|python-boot"
             ),
         }
     }
@@ -285,33 +287,57 @@ fn active_linux_hypervisor() -> LinuxHypervisorBackend {
 }
 
 fn supports_live_move() -> bool {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
     {
-        active_linux_hypervisor() == LinuxHypervisorBackend::Kvm
+        true
     }
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    )))]
     {
         false
     }
 }
 
 fn live_move_unsupported_reason() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        "macOS Hypervisor.framework permits one VM per process"
-    }
     #[cfg(target_os = "windows")]
     {
-        "active host hypervisor is Windows WHP"
+        "stopped-machine live move is not supported on Windows WHP"
     }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        not(feature = "smp"),
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
     {
-        "active host hypervisor is Linux MSHV (`/dev/mshv`)"
+        "binary was built without SMP feature (`--features kvm-smp`, `mshv-smp`, or `hvf-smp`)"
+    }
+    #[cfg(all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    {
+        "supported"
     }
     #[cfg(not(any(
-        target_os = "macos",
         target_os = "windows",
-        all(target_os = "linux", target_arch = "x86_64")
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
     )))]
     {
         "unsupported host platform"
@@ -415,8 +441,9 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
     let run_compute = has_suite(SuiteSelector::Compute);
     let run_skew = has_suite(SuiteSelector::Skew);
     // Opt-in diagnostic controls (`mem`, `futex`, `pipeline-exec`,
-    // `pipeline-pipe`, `net-tcp`, `snapshot-restore`) are excluded from
-    // `--suite all` so `--suite all` preserves the canonical showcase set.
+    // `pipeline-pipe`, `net-tcp`, `net-tcp-pingpong`, `snapshot-restore`) are
+    // excluded from `--suite all` so `--suite all` preserves the canonical
+    // showcase set.
     let run_mem = cfg.suites.contains(&SuiteSelector::Mem);
     let run_futex = cfg.suites.contains(&SuiteSelector::Futex);
     let run_pipeline_exec = cfg.suites.contains(&SuiteSelector::PipelineExec);
@@ -425,9 +452,10 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
     let run_hostio = has_suite(SuiteSelector::HostIo);
     let run_net = has_suite(SuiteSelector::Net);
     let run_net_tcp = cfg.suites.contains(&SuiteSelector::NetTcp);
-    // 1-to-1 `PausedMachine` live move requires 2 concurrent VMs on Linux
-    // x86-64 KVM; on Linux MSHV, macOS HVF, and Windows WHP `--suite all` skips
-    // `move`, while explicit `--suite move` surfaces a clear platform error.
+    let run_net_tcp_pp = cfg.suites.contains(&SuiteSelector::NetTcpPingpong);
+    // 1-to-1 `PausedMachine` v3 live move is supported across Linux x86-64
+    // (KVM and MSHV) and macOS Apple Silicon HVF; on Windows WHP `--suite all`
+    // skips `move`, while explicit `--suite move` surfaces `NotSupported`.
     let run_move = if supports_live_move() {
         has_suite(SuiteSelector::Move)
     } else {
@@ -612,6 +640,26 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
                 &sealed_showcase,
                 "net-tcp",
                 "host_net_tcp",
+                move |vcpus| format!("{vcpus} {port} 256"),
+                "frames/s",
+                true,
+                None,
+                Some(port),
+            )
+            .await?,
+        );
+    }
+
+    if run_net_tcp_pp {
+        let tcp_peer = TcpEchoPeer::start().context("start loopback TCP ping-pong peer")?;
+        let port = tcp_peer.port;
+        cells.extend(
+            run_standard_suite(
+                cfg,
+                &initrd_path,
+                &sealed_showcase,
+                "net-tcp-pingpong",
+                "host_net_tcp_pingpong",
                 move |vcpus| format!("{vcpus} {port} 256"),
                 "frames/s",
                 true,
@@ -822,7 +870,7 @@ async fn run_move_suite(
 ) -> Result<Vec<BenchmarkCell>> {
     if !supports_live_move() {
         bail!(
-            "1-to-1 PausedMachine live move (`--suite move`) requires Linux x86-64 KVM ({})",
+            "1-to-1 PausedMachine live move (`--suite move`) requires Linux x86-64 KVM/MSHV or macOS Apple Silicon HVF ({})",
             live_move_unsupported_reason()
         );
     }
@@ -897,31 +945,31 @@ async fn run_move_suite(
             let move_t0 = Instant::now();
             match move_idx % 3 {
                 1 => {
-                    sb.move_kvm_smp()?;
+                    sb.move_smp()?;
                     let dt = move_t0.elapsed().as_nanos() as u64;
                     move_inplace_ns.push(dt);
                     all_move_ns.push(dt);
                 }
                 2 => {
                     let t_cap = Instant::now();
-                    let paused = sb.pause_kvm_smp()?;
+                    let paused = sb.pause_smp()?;
                     let cap_dt = t_cap.elapsed().as_nanos() as u64;
                     capture_ns.push(cap_dt);
 
                     let t_res = Instant::now();
-                    sb.resume_paused_kvm_smp(paused)?;
+                    sb.resume_paused_smp(paused)?;
                     let res_dt = t_res.elapsed().as_nanos() as u64;
                     resume_inplace_ns.push(res_dt);
                     all_move_ns.push(cap_dt + res_dt);
                 }
                 _ => {
                     let t_cap = Instant::now();
-                    let paused = sb.pause_kvm_smp()?;
+                    let paused = sb.pause_smp()?;
                     let cap_dt = t_cap.elapsed().as_nanos() as u64;
                     capture_ns.push(cap_dt);
 
                     let t_rst = Instant::now();
-                    sb = make_builder()?.restore_paused_kvm_smp(paused)?;
+                    sb = make_builder()?.restore_paused_smp(paused)?;
                     let rst_dt = t_rst.elapsed().as_nanos() as u64;
                     restore_cold_ns.push(rst_dt);
                     all_move_ns.push(cap_dt + rst_dt);
@@ -987,9 +1035,8 @@ async fn run_move_suite(
 
         // Measure `PausedMachine::serialized_byte_sizes()` while the 2 MiB working set is still live.
         let _ = quiesce_external_resources(&mut sb, None).await?;
-        let paused_final = sb.pause_kvm_smp()?;
+        let paused_final = sb.pause_smp()?;
         let raw_sizes = paused_final
-            .into_host_paused_machine()
             .serialized_byte_sizes()
             .context("PausedMachine::serialized_byte_sizes")?;
         let size_metrics = PausedSizeMetrics::from_tuple(raw_sizes, move_scratch_mb);
@@ -1125,21 +1172,21 @@ async fn run_python_boot_suite(cfg: &RunConfig, py_cpio: &Path) -> Result<Vec<Be
         {
             let _ = quiesce_external_resources(&mut sb, None).await?;
             let t_mv = Instant::now();
-            sb.move_kvm_smp()?;
+            sb.move_smp()?;
             move_ns.push(t_mv.elapsed().as_nanos() as u64);
 
             let t_cap1 = Instant::now();
-            let p1 = sb.pause_kvm_smp()?;
+            let p1 = sb.pause_smp()?;
             capture_ns.push(t_cap1.elapsed().as_nanos() as u64);
             let t_res = Instant::now();
-            sb.resume_paused_kvm_smp(p1)?;
+            sb.resume_paused_smp(p1)?;
             resume_ns.push(t_res.elapsed().as_nanos() as u64);
 
             let t_cap2 = Instant::now();
-            let p2 = sb.pause_kvm_smp()?;
+            let p2 = sb.pause_smp()?;
             capture_ns.push(t_cap2.elapsed().as_nanos() as u64);
             let t_rst = Instant::now();
-            sb = make_py_builder()?.restore_paused_kvm_smp(p2)?;
+            sb = make_py_builder()?.restore_paused_smp(p2)?;
             restore_ns.push(t_rst.elapsed().as_nanos() as u64);
 
             sb.run("print('py-moved', state + 1)").await?;
@@ -1149,9 +1196,8 @@ async fn run_python_boot_suite(cfg: &RunConfig, py_cpio: &Path) -> Result<Vec<Be
             }
 
             let _ = quiesce_external_resources(&mut sb, None).await?;
-            let p_sz = sb.pause_kvm_smp()?;
+            let p_sz = sb.pause_smp()?;
             let raw_sz = p_sz
-                .into_host_paused_machine()
                 .serialized_byte_sizes()
                 .context("Python PausedMachine::serialized_byte_sizes")?;
             size_metrics = Some(PausedSizeMetrics::from_tuple(
@@ -2017,11 +2063,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            SuiteSelector::parse_list("mem,futex,net-tcp,snapshot-restore").unwrap(),
+            SuiteSelector::parse_list("mem,futex,net-tcp,net-tcp-pingpong,snapshot-restore")
+                .unwrap(),
             vec![
                 SuiteSelector::Mem,
                 SuiteSelector::Futex,
                 SuiteSelector::NetTcp,
+                SuiteSelector::NetTcpPingpong,
                 SuiteSelector::SnapshotRestore,
             ]
         );

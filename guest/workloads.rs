@@ -7,12 +7,13 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::runtime::{
-    AF_INET, BufWriter, EIO, PAGE_SIZE, STACK_BYTES, SockaddrIn, clock_monotonic_ns, close_fd,
-    current_cpu, ensure_stack, exit_process, exit_thread, fstat_len, futex_wait, futex_wake,
-    hl_host_call, join_thread, madvise_dontneed, mmap_anon, munmap_anon, nanosleep_ns, open_path,
-    parse_u64, pipe2_cloexec, pread_exact, rdtsc_ordered, read_exact, read_some, read_to_end,
-    set_result, spawn_thread, spawn_vfork_execve, split_ws, tcp_connect, tcp_socket, udp_recvfrom,
-    udp_sendto, udp_socket, waitpid_exact, write_all, yield_now,
+    AF_INET, BufWriter, EAGAIN, EIO, PAGE_SIZE, STACK_BYTES, SockaddrIn, clock_monotonic_ns,
+    close_fd, current_cpu, ensure_stack, epoll_create1_cloexec, epoll_ctl_add_in, epoll_wait_in,
+    exit_process, exit_thread, fstat_len, futex_wait, futex_wake, hl_host_call, join_thread,
+    madvise_dontneed, mmap_anon, munmap_anon, nanosleep_ns, open_path, parse_u64, pipe2_cloexec,
+    pread_exact, rdtsc_ordered, read_exact, read_some, read_to_end, set_result, spawn_thread,
+    spawn_vfork_execve, split_ws, tcp_connect, tcp_recv_dontwait, tcp_set_nodelay, tcp_socket,
+    udp_recvfrom, udp_sendto, udp_socket, waitpid_exact, write_all, yield_now,
 };
 
 pub const SELF_EXE: &[u8] = b"/usr/local/bin/smp_showcase_guest\0";
@@ -1961,6 +1962,219 @@ pub fn run_host_net_tcp(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
     format_ok_line(
         result_buf,
         b"host_net_tcp",
+        vcpus,
+        dt_ns,
+        dt_cyc,
+        total as u64,
+        HTCP_BYTES.load(Ordering::Acquire),
+        0,
+        HTCP_DIGEST.load(Ordering::Acquire),
+        HTCP_CPUS.load(Ordering::Acquire),
+        None,
+    )
+}
+
+// ── 5b2. host_net_tcp_pingpong: sequential request-response SOCK_STREAM TCP echo ──
+
+static HTCP_PP_MODE: AtomicU32 = AtomicU32::new(0);
+
+fn htcp_pingpong_slice(tid: usize) {
+    let vcpus = HTCP_VCPUS.load(Ordering::Acquire);
+    let port = HTCP_PORT.load(Ordering::Acquire) as u16;
+    let total = HTCP_TOTAL.load(Ordering::Acquire);
+    let per = total / vcpus;
+    let start = tid * per;
+    let end = start + per;
+
+    HTCP_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+
+    let Ok(sock) = tcp_socket() else {
+        HTCP_ERRS.fetch_add(1, Ordering::AcqRel);
+        return;
+    };
+    let dest = SockaddrIn {
+        sin_family: AF_INET,
+        sin_port: port.to_be(),
+        sin_addr: 0x7f00_0001u32.to_be(),
+        sin_zero: [0u8; 8],
+    };
+    if tcp_set_nodelay(sock).is_err() || tcp_connect(sock, &dest).is_err() {
+        let _ = close_fd(sock);
+        HTCP_ERRS.fetch_add(1, Ordering::AcqRel);
+        return;
+    }
+
+    let epfd = if vcpus > 1 {
+        let Ok(fd) = epoll_create1_cloexec() else {
+            let _ = close_fd(sock);
+            HTCP_ERRS.fetch_add(1, Ordering::AcqRel);
+            return;
+        };
+        if epoll_ctl_add_in(fd, sock).is_err() {
+            let _ = close_fd(fd);
+            let _ = close_fd(sock);
+            HTCP_ERRS.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        Some(fd)
+    } else {
+        None
+    };
+
+    let mut tx = [0u8; TCP_FRAME_BYTES];
+    let mut rx = [0u8; TCP_FRAME_BYTES];
+    let mut local_digest = 0u64;
+    let mut local_bytes = 0u64;
+    let mut seq = start;
+    while seq < end {
+        tx[0..4].copy_from_slice(&(seq as u32).to_le_bytes());
+        let mut i = 4usize;
+        while i < TCP_FRAME_BYTES {
+            tx[i] = ((seq * 31 + i * 13 + 7) & 0xff) as u8;
+            i += 1;
+        }
+        if !write_all(sock, &tx) {
+            HTCP_ERRS.fetch_add(1, Ordering::AcqRel);
+            break;
+        }
+
+        let ok = if let Some(ep) = epfd {
+            let mut got = 0usize;
+            let mut frame_ok = true;
+            while got < TCP_FRAME_BYTES {
+                if epoll_wait_in(ep, 5_000).is_err() {
+                    frame_ok = false;
+                    break;
+                }
+                match tcp_recv_dontwait(sock, &mut rx[got..]) {
+                    Ok(0) => {
+                        frame_ok = false;
+                        break;
+                    }
+                    Ok(n) => got += n,
+                    Err(rc) if rc == EAGAIN => continue,
+                    Err(_) => {
+                        frame_ok = false;
+                        break;
+                    }
+                }
+            }
+            frame_ok
+        } else {
+            read_exact(sock, &mut rx)
+        };
+        if !ok || rx != tx {
+            HTCP_ERRS.fetch_add(1, Ordering::AcqRel);
+            break;
+        }
+
+        local_digest ^= mix64(fnv1a_bytes(&rx) ^ (seq as u64));
+        local_bytes += (2 * TCP_FRAME_BYTES) as u64;
+        seq += 1;
+    }
+
+    if let Some(ep) = epfd {
+        let _ = close_fd(ep);
+    }
+    let _ = close_fd(sock);
+    HTCP_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+    HTCP_DIGEST.fetch_xor(local_digest, Ordering::AcqRel);
+    HTCP_BYTES.fetch_add(local_bytes, Ordering::AcqRel);
+}
+
+extern "C" fn htcp_pp_worker_entry(tid: usize) -> ! {
+    let mut spins = 0u32;
+    loop {
+        let go = HTCP_PP_MODE.load(Ordering::Acquire);
+        if go != 0 {
+            if go == 1 {
+                htcp_pingpong_slice(tid);
+            }
+            exit_thread(0);
+        }
+        spin_loop();
+        spins += 1;
+        if spins > 2_000_000 {
+            yield_now();
+            spins = 0;
+        }
+    }
+}
+
+pub fn run_host_net_tcp_pingpong(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
+    let (a0, rest) = split_ws(args);
+    let (a1, a2) = split_ws(rest);
+    let (Some(vcpus_u64), Some(port_u64)) = (parse_u64(a0), parse_u64(a1)) else {
+        return (54, 0);
+    };
+    let total = parse_u64(a2).unwrap_or(256) as usize;
+    let vcpus = vcpus_u64 as usize;
+    if !(1..=MAX_VCPUS).contains(&vcpus)
+        || port_u64 == 0
+        || port_u64 > 65_535
+        || total == 0
+        || !total.is_multiple_of(vcpus)
+    {
+        return (55, 0);
+    }
+
+    let mut w = 1usize;
+    while w < vcpus {
+        if ensure_stack(&HTCP_STACKS[w], STACK_BYTES) == 0 {
+            return (56, 0);
+        }
+        w += 1;
+    }
+
+    HTCP_VCPUS.store(vcpus, Ordering::Release);
+    HTCP_PORT.store(port_u64 as u32, Ordering::Release);
+    HTCP_TOTAL.store(total, Ordering::Release);
+    HTCP_PP_MODE.store(0, Ordering::Release);
+    HTCP_DIGEST.store(0, Ordering::Release);
+    HTCP_BYTES.store(0, Ordering::Release);
+    HTCP_ERRS.store(0, Ordering::Release);
+    HTCP_CPUS.store(0, Ordering::Release);
+
+    let t0_ns = clock_monotonic_ns();
+    let t0_cyc = rdtsc_ordered();
+
+    w = 1;
+    while w < vcpus {
+        if !spawn_thread(
+            &HTCP_STACKS[w],
+            &HTCP_PTIDS[w],
+            &HTCP_CTIDS[w],
+            htcp_pp_worker_entry,
+            w,
+        ) {
+            HTCP_PP_MODE.store(2, Ordering::Release);
+            let mut j = 1;
+            while j < w {
+                join_thread(&HTCP_CTIDS[j]);
+                j += 1;
+            }
+            return (57, 0);
+        }
+        w += 1;
+    }
+    HTCP_PP_MODE.store(1, Ordering::Release);
+    htcp_pingpong_slice(0);
+    w = 1;
+    while w < vcpus {
+        join_thread(&HTCP_CTIDS[w]);
+        w += 1;
+    }
+
+    let dt_cyc = rdtsc_ordered().saturating_sub(t0_cyc);
+    let dt_ns = clock_monotonic_ns().saturating_sub(t0_ns);
+
+    if HTCP_ERRS.load(Ordering::Acquire) != 0 {
+        return (58, 0);
+    }
+
+    format_ok_line(
+        result_buf,
+        b"host_net_tcp_pingpong",
         vcpus,
         dt_ns,
         dt_cyc,

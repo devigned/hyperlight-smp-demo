@@ -16,6 +16,7 @@ async fn whp_x86_64_smp_executes_suites_and_rejects_live_move() {
             SuiteSelector::HostIo,
             SuiteSelector::Net,
             SuiteSelector::NetTcp,
+            SuiteSelector::NetTcpPingpong,
             SuiteSelector::SnapshotRestore,
         ],
         cpus: vec![1, 2],
@@ -36,7 +37,7 @@ async fn whp_x86_64_smp_executes_suites_and_rejects_live_move() {
         "unexpected kernel_release={:?}",
         report.kernel_release
     );
-    assert_eq!(report.cells.len(), 17);
+    assert_eq!(report.cells.len(), 19);
 
     let find = |suite: &str, vcpus: u32| {
         report
@@ -79,6 +80,10 @@ async fn whp_x86_64_smp_executes_suites_and_rejects_live_move() {
     assert_eq!(find("net-tcp", 2).digest_hex, "0x5c7811fa3f1f9a43");
     assert_eq!(find("net-tcp", 2).observed_cpu_mask_hex, "0x3");
 
+    assert_eq!(find("net-tcp-pingpong", 1).digest_hex, "0x5c7811fa3f1f9a43");
+    assert_eq!(find("net-tcp-pingpong", 2).digest_hex, "0x5c7811fa3f1f9a43");
+    assert_eq!(find("net-tcp-pingpong", 2).observed_cpu_mask_hex, "0x3");
+
     assert_eq!(find("snapshot-restore", 1).digest_hex, "0x600d5afecafe0001");
 
     assert_eq!(find("hostio", 1).digest_hex, "0x53e7bd1dbb0a6f49");
@@ -104,7 +109,7 @@ async fn whp_x86_64_smp_executes_suites_and_rejects_live_move() {
         .await
         .expect_err("explicit --suite move must fail on Windows WHP");
     assert!(
-        err.to_string().contains("Linux x86-64 KVM"),
+        err.to_string().contains("Windows WHP"),
         "unexpected error: {err:#}"
     );
 }

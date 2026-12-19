@@ -174,6 +174,7 @@ fn dispatch_command(
         b"host_io" => workloads::run_host_io(hlcall_fd, args, result_buf),
         b"host_net" => workloads::run_host_net(args, result_buf),
         b"host_net_tcp" => workloads::run_host_net_tcp(args, result_buf),
+        b"host_net_tcp_pingpong" => workloads::run_host_net_tcp_pingpong(args, result_buf),
         b"mem_thp" => workloads::run_mem_thp(args, result_buf),
         b"futex_synch" => workloads::run_futex_synch(args, result_buf),
         b"stateful_step" => workloads::run_stateful_step(args, result_buf),

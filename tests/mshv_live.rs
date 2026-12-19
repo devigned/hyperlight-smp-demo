@@ -5,7 +5,7 @@
 use hyperlight_smp_demo::runner::{RunConfig, SuiteSelector, run_suites};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn mshv_x86_64_smp_executes_suites_and_rejects_live_move() {
+async fn mshv_x86_64_smp_executes_suites_and_live_move() {
     let cfg = RunConfig {
         suites: vec![
             SuiteSelector::IdleStep,
@@ -15,11 +15,13 @@ async fn mshv_x86_64_smp_executes_suites_and_rejects_live_move() {
             SuiteSelector::Futex,
             SuiteSelector::Net,
             SuiteSelector::NetTcp,
+            SuiteSelector::NetTcpPingpong,
+            SuiteSelector::Move,
             SuiteSelector::SnapshotRestore,
         ],
         cpus: vec![1, 2],
         iterations: 2,
-        move_iterations: 1,
+        move_iterations: 3,
         scratch_mb: 256,
         move_scratch_mb: 32,
         cpl0_kernel: None,
@@ -31,7 +33,7 @@ async fn mshv_x86_64_smp_executes_suites_and_rejects_live_move() {
     assert_eq!(report.host_os, "linux (mshv)");
     assert_eq!(report.host_arch, "x86_64");
     assert!(!report.kernel_release.is_empty());
-    assert_eq!(report.cells.len(), 15);
+    assert_eq!(report.cells.len(), 18);
 
     let find = |suite: &str, vcpus: u32| {
         report
@@ -66,6 +68,19 @@ async fn mshv_x86_64_smp_executes_suites_and_rejects_live_move() {
     assert_eq!(find("net-tcp", 2).digest_hex, "0x5c7811fa3f1f9a43");
     assert_eq!(find("net-tcp", 2).observed_cpu_mask_hex, "0x3");
 
+    assert_eq!(find("net-tcp-pingpong", 1).digest_hex, "0x5c7811fa3f1f9a43");
+    assert_eq!(find("net-tcp-pingpong", 2).digest_hex, "0x5c7811fa3f1f9a43");
+    assert_eq!(find("net-tcp-pingpong", 2).observed_cpu_mask_hex, "0x3");
+
+    assert_eq!(find("move", 2).digest_hex, "0xd8de2a45a4f0bbb7");
+    assert_eq!(find("move", 2).observed_cpu_mask_hex, "0x3");
+    let move_lc = find("move", 2).lifecycle.as_ref().expect("mshv move lc");
+    assert!(move_lc.move_inplace_ms.is_some());
+    assert!(move_lc.capture_ms.is_some());
+    assert!(move_lc.resume_inplace_ms.is_some());
+    assert!(move_lc.restore_cold_ms.is_some());
+    assert!(move_lc.serialized_sizes.is_some());
+
     assert_eq!(find("snapshot-restore", 1).digest_hex, "0x600d5afecafe0001");
 
     assert_eq!(find("idle-step", 2).digest_hex, "0x600d5afecafe0001");
@@ -75,18 +90,5 @@ async fn mshv_x86_64_smp_executes_suites_and_rejects_live_move() {
             .expect("mshv smp_port_stats")
             .dormant_ap_epochs
             >= 1
-    );
-
-    let move_cfg = RunConfig {
-        suites: vec![SuiteSelector::Move],
-        cpus: vec![2],
-        ..cfg
-    };
-    let err = run_suites(&move_cfg)
-        .await
-        .expect_err("explicit --suite move must fail on Linux MSHV");
-    assert!(
-        err.to_string().contains("Linux x86-64 KVM"),
-        "unexpected error: {err:#}"
     );
 }

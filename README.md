@@ -1,16 +1,17 @@
 # hyperlight-smp-demo
 
 `hyperlight-smp-demo` measures multi-vCPU scaling, concurrent host I/O, and
-(on Linux KVM) 1-to-1 `PausedMachine` live moves for Unikraft unikernels running
-on Linux `x86-64` KVM, Linux `x86-64` MSHV (`/dev/mshv`), macOS Apple Silicon
-`Hypervisor.framework` (`HVF`), and Windows `x86-64` WHP under Hyperlight.
+(on Linux KVM, Linux MSHV, and macOS Apple Silicon HVF) 1-to-1 `PausedMachine`
+v3 live moves for Unikraft unikernels running on Linux `x86-64` KVM, Linux
+`x86-64` MSHV (`/dev/mshv`), macOS Apple Silicon `Hypervisor.framework` (`HVF`),
+and Windows `x86-64` WHP under Hyperlight.
 
 ## Synopsis
 
 ```sh
 hyperlight-smp-demo [OPTIONS]
 
-  --suite <NAME>            all|compute|skew|mem|futex|pipeline|pipeline-exec|pipeline-pipe|hostio|net|net-tcp|move|snapshot-restore|idle-step|python-boot
+  --suite <NAME>            all|compute|skew|mem|futex|pipeline|pipeline-exec|pipeline-pipe|hostio|net|net-tcp|net-tcp-pingpong|move|snapshot-restore|idle-step|python-boot
   --cpus <LIST>             Comma-separated vCPU counts [default: 1,2,4,8]
   --iterations <N>          Timed iterations per (suite, vcpus) cell [default: 8]
   --move-iterations <N>     Live moves per vCPU count in the move suite [default: 24]
@@ -65,10 +66,11 @@ Every multi-vCPU cell verifies:
 | `hostio` | `host_io` | Concurrent per-vCPU `hostfs` `openat`/`fstat`/`pread64` (`16 KiB` chunks) across all APs paired with concurrent BSP `HLCALL_IOC_HOSTCALL` (`kv.hash`) host callbacks. |
 | `net` | `host_net` | Concurrent AP `1,024`-byte UDP loopback datagram echo round-trips through `hostnet` (`NetworkPolicy::AllowAll`). |
 | `net-tcp` | `host_net_tcp` | Opt-in diagnostic control (excluded from `--suite all`): concurrent `SOCK_STREAM` TCP loopback stream echo (`256 × 1,024`-byte pipelined frames in `16`-frame bursts) exercising `68 KiB` `HostSockRing` scratch stream rings. |
-| `move` | `move_init` + `move_epochs` | Linux `x86-64` KVM only: low-latency (`~25 ms`) 1-to-1 `PausedMachine` live moves (`move_kvm_smp`, `pause_kvm_smp` + `resume_paused_kvm_smp`, `pause_kvm_smp` + `restore_paused_kvm_smp`) over a live `2 MiB` multi-thread `mmap` + `MADV_DONTNEED` working set. Skipped by `--suite all` on Linux MSHV, macOS HVF, and Windows WHP. |
+| `net-tcp-pingpong` | `host_net_tcp_pingpong` | Opt-in diagnostic control (excluded from `--suite all`): `256` sequential `1,024`-byte request-response `SOCK_STREAM` TCP loopback turns across `vcpus` exercising `100 µs` hot-poll `HostSockRing` + `15 µs` `epoll_wait` spin. |
+| `move` | `move_init` + `move_epochs` | Linux `x86-64` KVM/MSHV and macOS Apple Silicon HVF: 1-to-1 `PausedMachine` v3 live moves (`move_smp`, `pause_smp` + `resume_paused_smp`, `pause_smp` + `restore_paused_smp`) over a live `2 MiB` multi-thread `mmap` + `MADV_DONTNEED` working set. Skipped by `--suite all` on Windows WHP (`NotSupported`). |
 | `snapshot-restore` | `idle_noop` | Opt-in diagnostic control (excluded from `--suite all`): `1`-vCPU `AppSandbox::snapshot` capture, in-place `restore`, and cold `SandboxBuilder::from_snapshot` boot (plus SMP `snapshot` refusal verification). |
 | `idle-step` | `idle_noop` | Minimal `/dev/hlcall` round-trip latency and baseline VM exits per quiescent boundary step. |
-| `python-boot` | CPython 3.12 initrd | Cold CPIO boot and 4-thread Python execution across `1, 2, 4, 8` vCPUs (plus live `PausedMachine` move and sparse payload ratio on Linux `x86-64` KVM). |
+| `python-boot` | CPython 3.12 initrd | Cold CPIO boot and 4-thread Python execution across `1, 2, 4, 8` vCPUs (plus live `PausedMachine` v3 move and sparse payload ratio on Linux `x86-64` KVM/MSHV and macOS Apple Silicon HVF). |
 
 ## Telemetry Methodology
 
