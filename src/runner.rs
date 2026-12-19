@@ -6,7 +6,8 @@
 //! CPU/RSS, host-step, hardware/per-port exit, and `PausedMachine` lifecycle telemetry.
 
 use std::collections::BTreeMap;
-use std::net::UdpSocket;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -39,12 +40,16 @@ pub enum SuiteSelector {
     All,
     Compute,
     Skew,
+    Mem,
+    Futex,
     Pipeline,
     PipelineExec,
     PipelinePipe,
     HostIo,
     Net,
+    NetTcp,
     Move,
+    SnapshotRestore,
     IdleStep,
     PythonBoot,
 }
@@ -55,17 +60,23 @@ impl SuiteSelector {
             "all" => Ok(Self::All),
             "compute" => Ok(Self::Compute),
             "skew" => Ok(Self::Skew),
+            "mem" | "mem-thp" | "mem_thp" => Ok(Self::Mem),
+            "futex" => Ok(Self::Futex),
             "pipeline" => Ok(Self::Pipeline),
             "pipeline-exec" | "pipeline_exec" | "pipelineexec" => Ok(Self::PipelineExec),
             "pipeline-pipe" | "pipeline_pipe" | "pipelinepipe" => Ok(Self::PipelinePipe),
             "hostio" | "host-io" | "host_io" => Ok(Self::HostIo),
             "net" | "hostnet" => Ok(Self::Net),
+            "net-tcp" | "net_tcp" | "nettcp" => Ok(Self::NetTcp),
             "move" => Ok(Self::Move),
+            "snapshot-restore" | "snapshot_restore" | "snapshotrestore" => {
+                Ok(Self::SnapshotRestore)
+            }
             "idle-step" | "idlestep" | "idle_step" => Ok(Self::IdleStep),
             "python-boot" | "pythonboot" | "python_boot" => Ok(Self::PythonBoot),
             other => bail!(
                 "unknown --suite {other:?}; expected one of: \
-                 all|compute|skew|pipeline|pipeline-exec|pipeline-pipe|hostio|net|move|idle-step|python-boot"
+                 all|compute|skew|mem|futex|pipeline|pipeline-exec|pipeline-pipe|hostio|net|net-tcp|move|snapshot-restore|idle-step|python-boot"
             ),
         }
     }
@@ -403,14 +414,17 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
 
     let run_compute = has_suite(SuiteSelector::Compute);
     let run_skew = has_suite(SuiteSelector::Skew);
-    // `pipeline-exec` and `pipeline-pipe` are opt-in diagnostic controls
-    // isolating the two halves of `pipeline`; `--suite all` preserves the
-    // canonical showcase suite set unchanged.
+    // Opt-in diagnostic controls (`mem`, `futex`, `pipeline-exec`,
+    // `pipeline-pipe`, `net-tcp`, `snapshot-restore`) are excluded from
+    // `--suite all` so `--suite all` preserves the canonical showcase set.
+    let run_mem = cfg.suites.contains(&SuiteSelector::Mem);
+    let run_futex = cfg.suites.contains(&SuiteSelector::Futex);
     let run_pipeline_exec = cfg.suites.contains(&SuiteSelector::PipelineExec);
     let run_pipeline_pipe = cfg.suites.contains(&SuiteSelector::PipelinePipe);
     let run_pipeline = has_suite(SuiteSelector::Pipeline);
     let run_hostio = has_suite(SuiteSelector::HostIo);
     let run_net = has_suite(SuiteSelector::Net);
+    let run_net_tcp = cfg.suites.contains(&SuiteSelector::NetTcp);
     // 1-to-1 `PausedMachine` live move requires 2 concurrent VMs on Linux
     // x86-64 KVM; on Linux MSHV, macOS HVF, and Windows WHP `--suite all` skips
     // `move`, while explicit `--suite move` surfaces a clear platform error.
@@ -419,6 +433,7 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
     } else {
         cfg.suites.contains(&SuiteSelector::Move)
     };
+    let run_snap = cfg.suites.contains(&SuiteSelector::SnapshotRestore);
     let run_idle = has_suite(SuiteSelector::IdleStep);
     let run_py = cfg.suites.contains(&SuiteSelector::PythonBoot)
         || (cfg.suites.contains(&SuiteSelector::All) && cfg.python_cpio.is_some());
@@ -451,6 +466,42 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
                 "compute_skewed",
                 |vcpus| format!("{vcpus} 8"),
                 "Mops/s",
+                true,
+                None,
+                None,
+            )
+            .await?,
+        );
+    }
+
+    if run_mem {
+        cells.extend(
+            run_standard_suite(
+                cfg,
+                &initrd_path,
+                &sealed_showcase,
+                "mem",
+                "mem_thp",
+                |vcpus| format!("{vcpus} 16384"),
+                "pages/s",
+                true,
+                None,
+                None,
+            )
+            .await?,
+        );
+    }
+
+    if run_futex {
+        cells.extend(
+            run_standard_suite(
+                cfg,
+                &initrd_path,
+                &sealed_showcase,
+                "futex",
+                "futex_synch",
+                |vcpus| format!("{vcpus} 512"),
+                "ops/s",
                 true,
                 None,
                 None,
@@ -551,6 +602,26 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
         );
     }
 
+    if run_net_tcp {
+        let tcp_peer = TcpEchoPeer::start().context("start loopback TCP echo peer")?;
+        let port = tcp_peer.port;
+        cells.extend(
+            run_standard_suite(
+                cfg,
+                &initrd_path,
+                &sealed_showcase,
+                "net-tcp",
+                "host_net_tcp",
+                move |vcpus| format!("{vcpus} {port} 256"),
+                "frames/s",
+                true,
+                None,
+                Some(port),
+            )
+            .await?,
+        );
+    }
+
     if run_idle {
         cells.extend(
             run_standard_suite(
@@ -571,6 +642,10 @@ pub async fn run_suites(cfg: &RunConfig) -> Result<SuiteReport> {
 
     if run_move {
         cells.extend(run_move_suite(cfg, &initrd_path, &sealed_showcase).await?);
+    }
+
+    if run_snap {
+        cells.extend(run_snapshot_restore_suite(cfg, &initrd_path, &sealed_showcase).await?);
     }
 
     if run_py {
@@ -1454,6 +1529,207 @@ impl Drop for UdpEchoPeer {
     }
 }
 
+struct TcpEchoPeer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TcpEchoPeer {
+    fn start() -> Result<Self> {
+        let listener =
+            TcpListener::bind(("127.0.0.1", 0)).context("bind loopback TCP echo listener")?;
+        let port = listener.local_addr()?.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_bg.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = stream.set_nodelay(true);
+                workers.push(std::thread::spawn(move || {
+                    let mut buf = [0u8; 32_768];
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+        Ok(Self {
+            port,
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for TcpEchoPeer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+async fn run_snapshot_restore_suite(
+    cfg: &RunConfig,
+    initrd_path: &Path,
+    sealed_smp: &PresealedSmpInitrd,
+) -> Result<Vec<BenchmarkCell>> {
+    // Verify SMP `snapshot()` refusal across any requested `>= 2` vCPU counts first
+    // (dropping each sandbox before proceeding so macOS HVF keeps 1 VM/process).
+    for &vcpus in &cfg.cpus {
+        if vcpus >= 2 {
+            let mut smp_sb = make_showcase_builder(
+                cfg,
+                initrd_path,
+                sealed_smp,
+                vcpus,
+                cfg.move_scratch_mb,
+                Some(GUEST_DRIVER_ABS_PATH),
+                None,
+                false,
+                None,
+            )?
+            .boot()
+            .with_context(|| format!("boot {vcpus}-vCPU sandbox for snapshot refusal check"))?;
+            match smp_sb.snapshot() {
+                Err(Error::Vcpus { requested, .. }) if requested == vcpus => {}
+                Err(e) => bail!("expected Error::Vcpus({vcpus}) on SMP snapshot(), got {e}"),
+                Ok(_) => bail!("SMP snapshot() unexpectedly succeeded at {vcpus} vCPUs"),
+            }
+            drop(smp_sb);
+        }
+    }
+
+    let boot_t0 = Instant::now();
+    let mut sb = make_showcase_builder(
+        cfg,
+        initrd_path,
+        sealed_smp,
+        1,
+        cfg.move_scratch_mb,
+        Some(GUEST_DRIVER_ABS_PATH),
+        None,
+        false,
+        None,
+    )?
+    .boot()
+    .context("boot 1-vCPU sandbox for snapshot-restore")?;
+    let startup_ms = boot_t0.elapsed().as_secs_f64() * 1_000.0;
+
+    let (warm_raw, _) = drive_guest_call(&mut sb, "idle_noop", "1").await?;
+    let warm_reply = GuestReply::parse(&warm_raw)?;
+    warm_reply.verify_invariants(1, false)?;
+
+    let mut capture_ns = Vec::with_capacity(cfg.iterations.max(1));
+    let mut resume_inplace_ns = Vec::with_capacity(cfg.iterations);
+    let mut restore_cold_ns = Vec::with_capacity(cfg.iterations);
+    let mut all_samples_ns = Vec::with_capacity(cfg.iterations);
+    let mut step_turns = 0u64;
+    let mut kvm_accum = KvmHardwareStats::default();
+
+    let cap0_t0 = Instant::now();
+    let mut snap = sb.snapshot().context("capture initial 1-vCPU snapshot")?;
+    capture_ns.push(cap0_t0.elapsed().as_nanos() as u64);
+
+    let cpu_before = ProcessCpuSample::capture();
+    let batch_t0 = Instant::now();
+
+    for iter_idx in 0..cfg.iterations {
+        if iter_idx % 2 == 0 {
+            let kvm_pre = KvmHardwareStats::capture_current_process();
+            let t0 = Instant::now();
+            sb.restore(snap.clone())
+                .context("in-place 1-vCPU snapshot restore")?;
+            let (raw, steps) = drive_guest_call(&mut sb, "idle_noop", "1").await?;
+            let dt = t0.elapsed().as_nanos() as u64;
+            kvm_accum.add_assign(KvmHardwareStats::capture_current_process().delta_since(kvm_pre));
+            let reply = GuestReply::parse(&raw)?;
+            reply.verify_invariants(1, false)?;
+            step_turns += steps;
+            resume_inplace_ns.push(dt);
+            all_samples_ns.push(dt);
+
+            let cap_t0 = Instant::now();
+            snap = sb.snapshot().context("re-capture 1-vCPU snapshot")?;
+            capture_ns.push(cap_t0.elapsed().as_nanos() as u64);
+        } else {
+            // Drop `sb` before booting a cold restored VM so macOS HVF keeps 1 VM/process.
+            drop(sb);
+            let t0 = Instant::now();
+            sb = SandboxBuilder::from_snapshot(snap.clone())
+                .echo_output(false)
+                .boot()
+                .context("cold 1-vCPU from_snapshot boot")?;
+            let kvm_pre = KvmHardwareStats::capture_current_process();
+            let (raw, steps) = drive_guest_call(&mut sb, "idle_noop", "1").await?;
+            let dt = t0.elapsed().as_nanos() as u64;
+            kvm_accum.add_assign(KvmHardwareStats::capture_current_process().delta_since(kvm_pre));
+            let reply = GuestReply::parse(&raw)?;
+            reply.verify_invariants(1, false)?;
+            step_turns += steps;
+            restore_cold_ns.push(dt);
+            all_samples_ns.push(dt);
+        }
+    }
+
+    let batch_wall_s = batch_t0.elapsed().as_secs_f64().max(1e-9);
+    let cpu_after = ProcessCpuSample::capture();
+    let wall_latency = LatencyStats::from_nanos(&all_samples_ns);
+
+    Ok(vec![BenchmarkCell {
+        suite: "snapshot-restore".to_owned(),
+        vcpus: 1,
+        iterations: cfg.iterations,
+        wall_latency,
+        guest_mean_ms: wall_latency.mean_ms,
+        throughput_value: (cfg.iterations as f64) / batch_wall_s,
+        throughput_unit: "restores/s".to_owned(),
+        bandwidth_mib_s: 0.0,
+        scaling_vs_1vcpu: Some(1.0),
+        digest_hex: format!("0x{:016x}", warm_reply.digest),
+        observed_cpu_mask_hex: "0x1".to_owned(),
+        eio_errors: 0,
+        skew_max_cpu_pct: None,
+        process_cpu: cpu_after.delta_since(cpu_before, batch_wall_s * 1_000.0, 1),
+        host_steps: HostStepMetrics {
+            calls_dispatched: cfg.iterations as u64,
+            step_turns,
+            host_callbacks: 0,
+        },
+        kvm_exits: kvm_accum,
+        smp_port_stats: None,
+        lifecycle: Some(LifecycleTelemetry {
+            startup_ms,
+            capture_ms: Some(LatencyStats::from_nanos(&capture_ns)),
+            resume_inplace_ms: (!resume_inplace_ns.is_empty())
+                .then(|| LatencyStats::from_nanos(&resume_inplace_ns)),
+            restore_cold_ms: (!restore_cold_ns.is_empty())
+                .then(|| LatencyStats::from_nanos(&restore_cold_ns)),
+            move_inplace_ms: None,
+            serialized_sizes: None,
+        }),
+    }])
+}
+
 /// Decode a 48-byte `CPUID` (`0x8000_0002..=0x8000_0004`) processor brand string.
 pub fn decode_cpuid_brand_bytes(raw: &[u8; 48]) -> Option<String> {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
@@ -1738,6 +2014,15 @@ mod tests {
                 SuiteSelector::PipelineExec,
                 SuiteSelector::PipelinePipe,
                 SuiteSelector::Pipeline,
+            ]
+        );
+        assert_eq!(
+            SuiteSelector::parse_list("mem,futex,net-tcp,snapshot-restore").unwrap(),
+            vec![
+                SuiteSelector::Mem,
+                SuiteSelector::Futex,
+                SuiteSelector::NetTcp,
+                SuiteSelector::SnapshotRestore,
             ]
         );
         assert_eq!(

@@ -38,6 +38,8 @@ const SYS_NANOSLEEP: usize = 35;
 #[cfg(target_arch = "x86_64")]
 const SYS_SOCKET: usize = 41;
 #[cfg(target_arch = "x86_64")]
+const SYS_CONNECT: usize = 42;
+#[cfg(target_arch = "x86_64")]
 const SYS_SENDTO: usize = 44;
 #[cfg(target_arch = "x86_64")]
 const SYS_RECVFROM: usize = 45;
@@ -96,6 +98,8 @@ const SYS_CLOCK_GETTIME: usize = 113;
 const SYS_SCHED_YIELD: usize = 124;
 #[cfg(target_arch = "aarch64")]
 const SYS_SOCKET: usize = 198;
+#[cfg(target_arch = "aarch64")]
+const SYS_CONNECT: usize = 203;
 #[cfg(target_arch = "aarch64")]
 const SYS_SENDTO: usize = 206;
 #[cfg(target_arch = "aarch64")]
@@ -157,6 +161,7 @@ const THREAD_FLAGS: usize = CLONE_VM
     | CLONE_CHILD_CLEARTID;
 
 pub const AF_INET: u16 = 2;
+pub const SOCK_STREAM: usize = 1;
 pub const SOCK_DGRAM: usize = 2;
 
 pub const HLCALL_IOC_MAXLEN: usize = 0x8008_4801;
@@ -846,6 +851,31 @@ pub fn write_all(fd: usize, mut buf: &[u8]) -> bool {
 
 pub fn pipe2_cloexec(fds: &mut [i32; 2]) -> isize {
     unsafe { sc2(SYS_PIPE2, fds.as_mut_ptr() as usize, O_CLOEXEC) }
+}
+
+pub fn tcp_socket() -> Result<usize, isize> {
+    let rc = unsafe { sc3(SYS_SOCKET, AF_INET as usize, SOCK_STREAM, 0) };
+    if rc < 0 { Err(rc) } else { Ok(rc as usize) }
+}
+
+pub fn tcp_connect(fd: usize, addr: &SockaddrIn) -> Result<(), isize> {
+    loop {
+        let rc = unsafe {
+            sc3(
+                SYS_CONNECT,
+                fd,
+                (addr as *const SockaddrIn) as usize,
+                core::mem::size_of::<SockaddrIn>(),
+            )
+        };
+        if rc == EINTR {
+            continue;
+        }
+        if rc < 0 {
+            return Err(rc);
+        }
+        return Ok(());
+    }
 }
 
 pub fn udp_socket() -> Result<usize, isize> {

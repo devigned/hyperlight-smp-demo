@@ -7,12 +7,12 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::runtime::{
-    AF_INET, BufWriter, EIO, PAGE_SIZE, SockaddrIn, clock_monotonic_ns, close_fd, current_cpu,
-    exit_process, exit_thread, fstat_len, futex_wait, futex_wake, hl_host_call, join_thread,
-    madvise_dontneed, mmap_anon, munmap_anon, nanosleep_ns, open_path, parse_u64, pipe2_cloexec,
-    pread_exact, rdtsc_ordered, read_exact, read_some, read_to_end, set_result, spawn_thread,
-    spawn_vfork_execve, split_ws, udp_recvfrom, udp_sendto, udp_socket, waitpid_exact, write_all,
-    yield_now,
+    AF_INET, BufWriter, EIO, PAGE_SIZE, STACK_BYTES, SockaddrIn, clock_monotonic_ns, close_fd,
+    current_cpu, ensure_stack, exit_process, exit_thread, fstat_len, futex_wait, futex_wake,
+    hl_host_call, join_thread, madvise_dontneed, mmap_anon, munmap_anon, nanosleep_ns, open_path,
+    parse_u64, pipe2_cloexec, pread_exact, rdtsc_ordered, read_exact, read_some, read_to_end,
+    set_result, spawn_thread, spawn_vfork_execve, split_ws, tcp_connect, tcp_socket, udp_recvfrom,
+    udp_sendto, udp_socket, waitpid_exact, write_all, yield_now,
 };
 
 pub const SELF_EXE: &[u8] = b"/usr/local/bin/smp_showcase_guest\0";
@@ -1570,12 +1570,13 @@ static HNET_CTIDS: [AtomicI32; MAX_VCPUS] = [const { AtomicI32::new(0) }; MAX_VC
 static HNET_VCPUS: AtomicUsize = AtomicUsize::new(1);
 static HNET_PORT: AtomicU32 = AtomicU32::new(0);
 static HNET_TOTAL: AtomicUsize = AtomicUsize::new(0);
+static HNET_GO: AtomicU32 = AtomicU32::new(0);
 static HNET_DIGEST: AtomicU64 = AtomicU64::new(0);
 static HNET_BYTES: AtomicU64 = AtomicU64::new(0);
 static HNET_ERRS: AtomicU64 = AtomicU64::new(0);
 static HNET_CPUS: AtomicU32 = AtomicU32::new(0);
 
-extern "C" fn hnet_worker_entry(tid: usize) -> ! {
+fn hnet_run_slice(tid: usize) {
     let vcpus = HNET_VCPUS.load(Ordering::Acquire);
     let port = HNET_PORT.load(Ordering::Acquire) as u16;
     let total = HNET_TOTAL.load(Ordering::Acquire);
@@ -1589,7 +1590,7 @@ extern "C" fn hnet_worker_entry(tid: usize) -> ! {
         Ok(fd) => fd,
         Err(_) => {
             HNET_ERRS.fetch_add(1, Ordering::AcqRel);
-            exit_thread(0);
+            return;
         }
     };
 
@@ -1630,7 +1631,25 @@ extern "C" fn hnet_worker_entry(tid: usize) -> ! {
     HNET_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
     HNET_DIGEST.fetch_xor(local_digest, Ordering::AcqRel);
     HNET_BYTES.fetch_add(local_bytes, Ordering::AcqRel);
-    exit_thread(0)
+}
+
+extern "C" fn hnet_worker_entry(tid: usize) -> ! {
+    let mut spins = 0u32;
+    loop {
+        let go = HNET_GO.load(Ordering::Acquire);
+        if go != 0 {
+            if go == 1 {
+                hnet_run_slice(tid);
+            }
+            exit_thread(0);
+        }
+        spin_loop();
+        spins += 1;
+        if spins > 2_000_000 {
+            yield_now();
+            spins = 0;
+        }
+    }
 }
 
 pub fn run_host_net(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
@@ -1650,9 +1669,18 @@ pub fn run_host_net(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
         return (51, 0);
     }
 
+    let mut w = 1usize;
+    while w < vcpus {
+        if ensure_stack(&HNET_STACKS[w], STACK_BYTES) == 0 {
+            return (52, 0);
+        }
+        w += 1;
+    }
+
     HNET_VCPUS.store(vcpus, Ordering::Release);
     HNET_PORT.store(port_u64 as u32, Ordering::Release);
     HNET_TOTAL.store(total, Ordering::Release);
+    HNET_GO.store(0, Ordering::Release);
     HNET_DIGEST.store(0, Ordering::Release);
     HNET_BYTES.store(0, Ordering::Release);
     HNET_ERRS.store(0, Ordering::Release);
@@ -1661,7 +1689,7 @@ pub fn run_host_net(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
     let t0_ns = clock_monotonic_ns();
     let t0_cyc = rdtsc_ordered();
 
-    let mut w = 0usize;
+    w = 1;
     while w < vcpus {
         if !spawn_thread(
             &HNET_STACKS[w],
@@ -1670,7 +1698,8 @@ pub fn run_host_net(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
             hnet_worker_entry,
             w,
         ) {
-            let mut j = 0;
+            HNET_GO.store(2, Ordering::Release);
+            let mut j = 1;
             while j < w {
                 join_thread(&HNET_CTIDS[j]);
                 j += 1;
@@ -1679,7 +1708,9 @@ pub fn run_host_net(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
         }
         w += 1;
     }
-    w = 0;
+    HNET_GO.store(1, Ordering::Release);
+    hnet_run_slice(0);
+    w = 1;
     while w < vcpus {
         join_thread(&HNET_CTIDS[w]);
         w += 1;
@@ -1703,6 +1734,554 @@ pub fn run_host_net(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
         0,
         HNET_DIGEST.load(Ordering::Acquire),
         HNET_CPUS.load(Ordering::Acquire),
+        None,
+    )
+}
+
+// ── 5b. host_net_tcp: concurrent SOCK_STREAM TCP loopback stream echo (HostSockRing) ──
+
+const TCP_FRAME_BYTES: usize = 1024;
+const TCP_BATCH_FRAMES: usize = 16; // 16 x 1 KiB pipelined writes/reads per 16 KiB burst
+const TCP_WORKER_SCRATCH_BYTES: usize = 2 * TCP_BATCH_FRAMES * TCP_FRAME_BYTES; // 32 KiB
+
+static HTCP_STACKS: [AtomicUsize; MAX_VCPUS] = [const { AtomicUsize::new(0) }; MAX_VCPUS];
+static HTCP_BUFS: [AtomicUsize; MAX_VCPUS] = [const { AtomicUsize::new(0) }; MAX_VCPUS];
+static HTCP_PTIDS: [AtomicI32; MAX_VCPUS] = [const { AtomicI32::new(0) }; MAX_VCPUS];
+static HTCP_CTIDS: [AtomicI32; MAX_VCPUS] = [const { AtomicI32::new(0) }; MAX_VCPUS];
+
+static HTCP_VCPUS: AtomicUsize = AtomicUsize::new(1);
+static HTCP_PORT: AtomicU32 = AtomicU32::new(0);
+static HTCP_TOTAL: AtomicUsize = AtomicUsize::new(0);
+static HTCP_GO: AtomicU32 = AtomicU32::new(0);
+static HTCP_DIGEST: AtomicU64 = AtomicU64::new(0);
+static HTCP_BYTES: AtomicU64 = AtomicU64::new(0);
+static HTCP_ERRS: AtomicU64 = AtomicU64::new(0);
+static HTCP_CPUS: AtomicU32 = AtomicU32::new(0);
+
+fn htcp_run_slice(tid: usize) {
+    let vcpus = HTCP_VCPUS.load(Ordering::Acquire);
+    let port = HTCP_PORT.load(Ordering::Acquire) as u16;
+    let total = HTCP_TOTAL.load(Ordering::Acquire);
+    let per = total / vcpus;
+    let start = tid * per;
+    let end = start + per;
+
+    HTCP_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+
+    let buf_ptr = HTCP_BUFS[tid].load(Ordering::Acquire) as *mut u8;
+    if buf_ptr.is_null() {
+        HTCP_ERRS.fetch_add(1, Ordering::AcqRel);
+        return;
+    }
+    let half = TCP_BATCH_FRAMES * TCP_FRAME_BYTES;
+    let (tx_all, rx_all) = unsafe {
+        (
+            core::slice::from_raw_parts_mut(buf_ptr, half),
+            core::slice::from_raw_parts_mut(buf_ptr.add(half), half),
+        )
+    };
+
+    let sock = match tcp_socket() {
+        Ok(fd) => fd,
+        Err(_) => {
+            HTCP_ERRS.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+    };
+
+    let dest = SockaddrIn {
+        sin_family: AF_INET,
+        sin_port: port.to_be(),
+        sin_addr: 0x7f00_0001u32.to_be(),
+        sin_zero: [0u8; 8],
+    };
+
+    if tcp_connect(sock, &dest).is_err() {
+        let _ = close_fd(sock);
+        HTCP_ERRS.fetch_add(1, Ordering::AcqRel);
+        return;
+    }
+
+    let mut local_digest = 0u64;
+    let mut local_bytes = 0u64;
+    let mut seq = start;
+    while seq < end {
+        let batch = (end - seq).min(TCP_BATCH_FRAMES);
+        let batch_bytes = batch * TCP_FRAME_BYTES;
+        let mut write_ok = true;
+        let mut b = 0usize;
+        while b < batch {
+            let fseq = seq + b;
+            let frame = &mut tx_all[b * TCP_FRAME_BYTES..(b + 1) * TCP_FRAME_BYTES];
+            frame[0..4].copy_from_slice(&(fseq as u32).to_le_bytes());
+            let mut i = 4usize;
+            while i < TCP_FRAME_BYTES {
+                frame[i] = ((fseq * 31 + i * 13 + 7) & 0xff) as u8;
+                i += 1;
+            }
+            if !write_all(sock, frame) {
+                write_ok = false;
+                break;
+            }
+            b += 1;
+        }
+        if !write_ok {
+            HTCP_ERRS.fetch_add(1, Ordering::AcqRel);
+            break;
+        }
+
+        let mut read_ok = true;
+        b = 0;
+        while b < batch {
+            let rxf = &mut rx_all[b * TCP_FRAME_BYTES..(b + 1) * TCP_FRAME_BYTES];
+            if !read_exact(sock, rxf) {
+                read_ok = false;
+                break;
+            }
+            b += 1;
+        }
+        if !read_ok || rx_all[..batch_bytes] != tx_all[..batch_bytes] {
+            HTCP_ERRS.fetch_add(1, Ordering::AcqRel);
+            break;
+        }
+
+        b = 0;
+        while b < batch {
+            let fseq = seq + b;
+            let rxf = &rx_all[b * TCP_FRAME_BYTES..(b + 1) * TCP_FRAME_BYTES];
+            local_digest ^= mix64(fnv1a_bytes(rxf) ^ (fseq as u64));
+            b += 1;
+        }
+        local_bytes += (2 * batch_bytes) as u64;
+        seq += batch;
+    }
+
+    let _ = close_fd(sock);
+    HTCP_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+    HTCP_DIGEST.fetch_xor(local_digest, Ordering::AcqRel);
+    HTCP_BYTES.fetch_add(local_bytes, Ordering::AcqRel);
+}
+
+extern "C" fn htcp_worker_entry(tid: usize) -> ! {
+    let mut spins = 0u32;
+    loop {
+        let go = HTCP_GO.load(Ordering::Acquire);
+        if go != 0 {
+            if go == 1 {
+                htcp_run_slice(tid);
+            }
+            exit_thread(0);
+        }
+        spin_loop();
+        spins += 1;
+        if spins > 2_000_000 {
+            yield_now();
+            spins = 0;
+        }
+    }
+}
+
+pub fn run_host_net_tcp(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
+    let (a0, rest) = split_ws(args);
+    let (a1, a2) = split_ws(rest);
+    let (Some(vcpus_u64), Some(port_u64)) = (parse_u64(a0), parse_u64(a1)) else {
+        return (54, 0);
+    };
+    let total = parse_u64(a2).unwrap_or(256) as usize;
+    let vcpus = vcpus_u64 as usize;
+    if !(1..=MAX_VCPUS).contains(&vcpus)
+        || port_u64 == 0
+        || port_u64 > 65_535
+        || total == 0
+        || !total.is_multiple_of(vcpus)
+    {
+        return (55, 0);
+    }
+
+    let mut w = 0usize;
+    while w < vcpus {
+        if HTCP_BUFS[w].load(Ordering::Acquire) == 0 {
+            let Ok(p) = mmap_anon(TCP_WORKER_SCRATCH_BYTES) else {
+                return (56, 0);
+            };
+            HTCP_BUFS[w].store(p as usize, Ordering::Release);
+        }
+        if w >= 1 && ensure_stack(&HTCP_STACKS[w], STACK_BYTES) == 0 {
+            return (56, 0);
+        }
+        w += 1;
+    }
+
+    HTCP_VCPUS.store(vcpus, Ordering::Release);
+    HTCP_PORT.store(port_u64 as u32, Ordering::Release);
+    HTCP_TOTAL.store(total, Ordering::Release);
+    HTCP_GO.store(0, Ordering::Release);
+    HTCP_DIGEST.store(0, Ordering::Release);
+    HTCP_BYTES.store(0, Ordering::Release);
+    HTCP_ERRS.store(0, Ordering::Release);
+    HTCP_CPUS.store(0, Ordering::Release);
+
+    let t0_ns = clock_monotonic_ns();
+    let t0_cyc = rdtsc_ordered();
+
+    w = 1;
+    while w < vcpus {
+        if !spawn_thread(
+            &HTCP_STACKS[w],
+            &HTCP_PTIDS[w],
+            &HTCP_CTIDS[w],
+            htcp_worker_entry,
+            w,
+        ) {
+            HTCP_GO.store(2, Ordering::Release);
+            let mut j = 1;
+            while j < w {
+                join_thread(&HTCP_CTIDS[j]);
+                j += 1;
+            }
+            return (57, 0);
+        }
+        w += 1;
+    }
+    HTCP_GO.store(1, Ordering::Release);
+    htcp_run_slice(0);
+    w = 1;
+    while w < vcpus {
+        join_thread(&HTCP_CTIDS[w]);
+        w += 1;
+    }
+
+    let dt_cyc = rdtsc_ordered().saturating_sub(t0_cyc);
+    let dt_ns = clock_monotonic_ns().saturating_sub(t0_ns);
+
+    if HTCP_ERRS.load(Ordering::Acquire) != 0 {
+        return (58, 0);
+    }
+
+    format_ok_line(
+        result_buf,
+        b"host_net_tcp",
+        vcpus,
+        dt_ns,
+        dt_cyc,
+        total as u64,
+        HTCP_BYTES.load(Ordering::Acquire),
+        0,
+        HTCP_DIGEST.load(Ordering::Acquire),
+        HTCP_CPUS.load(Ordering::Acquire),
+        None,
+    )
+}
+
+// ── 5c. mem_thp: concurrent >= 8 MiB/worker anonymous THP fault + munmap ─
+
+static MEM_STACKS: [AtomicUsize; MAX_VCPUS] = [const { AtomicUsize::new(0) }; MAX_VCPUS];
+static MEM_PTIDS: [AtomicI32; MAX_VCPUS] = [const { AtomicI32::new(0) }; MAX_VCPUS];
+static MEM_CTIDS: [AtomicI32; MAX_VCPUS] = [const { AtomicI32::new(0) }; MAX_VCPUS];
+
+static MEM_VCPUS: AtomicUsize = AtomicUsize::new(1);
+static MEM_PAGES_PER_WORKER: AtomicUsize = AtomicUsize::new(0);
+static MEM_GO: AtomicU32 = AtomicU32::new(0);
+static MEM_DIGEST: AtomicU64 = AtomicU64::new(0);
+static MEM_ERRS: AtomicU64 = AtomicU64::new(0);
+static MEM_CPUS: AtomicU32 = AtomicU32::new(0);
+
+fn mem_run_slice(tid: usize) {
+    let vcpus = MEM_VCPUS.load(Ordering::Acquire);
+    let pages = MEM_PAGES_PER_WORKER.load(Ordering::Acquire);
+    let len = pages * PAGE_SIZE;
+
+    MEM_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+
+    let ptr = match mmap_anon(len) {
+        Ok(p) => p,
+        Err(_) => {
+            MEM_ERRS.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+    };
+
+    let mut acc = 0u64;
+    let mut p = 0usize;
+    while p < pages {
+        let gp = tid * pages + p;
+        let tag = page_stamp(7, gp);
+        unsafe {
+            let head = ptr.add(p * PAGE_SIZE).cast::<u64>();
+            let tail = ptr.add((p + 1) * PAGE_SIZE - 8).cast::<u64>();
+            write_volatile(head, tag);
+            write_volatile(tail, tag.rotate_left(23));
+            let gh = read_volatile(head);
+            let gt = read_volatile(tail);
+            if gh != tag || gt != tag.rotate_left(23) {
+                MEM_ERRS.fetch_add(1, Ordering::AcqRel);
+                break;
+            }
+        }
+        acc ^= tag;
+        p += 1;
+    }
+
+    if munmap_anon(ptr, len).is_err() {
+        MEM_ERRS.fetch_add(1, Ordering::AcqRel);
+    }
+
+    MEM_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+    MEM_DIGEST.fetch_xor(acc, Ordering::AcqRel);
+}
+
+extern "C" fn mem_worker_entry(tid: usize) -> ! {
+    let mut spins = 0u32;
+    loop {
+        let go = MEM_GO.load(Ordering::Acquire);
+        if go != 0 {
+            if go == 1 {
+                mem_run_slice(tid);
+            }
+            exit_thread(0);
+        }
+        spin_loop();
+        spins += 1;
+        if spins > 2_000_000 {
+            yield_now();
+            spins = 0;
+        }
+    }
+}
+
+pub fn run_mem_thp(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
+    let (a0, a1) = split_ws(args);
+    let Some(vcpus_u64) = parse_u64(a0) else {
+        return (80, 0);
+    };
+    // Default 16,384 pages = 64 MiB total (`>= 8 MiB` per worker at `1..=8` vCPUs).
+    let total_pages = parse_u64(a1).unwrap_or(16_384) as usize;
+    let vcpus = vcpus_u64 as usize;
+    if !(1..=MAX_VCPUS).contains(&vcpus) || total_pages == 0 || !total_pages.is_multiple_of(vcpus) {
+        return (81, 0);
+    }
+
+    let mut w = 1usize;
+    while w < vcpus {
+        if ensure_stack(&MEM_STACKS[w], STACK_BYTES) == 0 {
+            return (82, 0);
+        }
+        w += 1;
+    }
+
+    MEM_VCPUS.store(vcpus, Ordering::Release);
+    MEM_PAGES_PER_WORKER.store(total_pages / vcpus, Ordering::Release);
+    MEM_GO.store(0, Ordering::Release);
+    MEM_DIGEST.store(0, Ordering::Release);
+    MEM_ERRS.store(0, Ordering::Release);
+    MEM_CPUS.store(0, Ordering::Release);
+
+    let t0_ns = clock_monotonic_ns();
+    let t0_cyc = rdtsc_ordered();
+
+    w = 1;
+    while w < vcpus {
+        if !spawn_thread(
+            &MEM_STACKS[w],
+            &MEM_PTIDS[w],
+            &MEM_CTIDS[w],
+            mem_worker_entry,
+            w,
+        ) {
+            MEM_GO.store(2, Ordering::Release);
+            let mut j = 1;
+            while j < w {
+                join_thread(&MEM_CTIDS[j]);
+                j += 1;
+            }
+            return (83, 0);
+        }
+        w += 1;
+    }
+    MEM_GO.store(1, Ordering::Release);
+    mem_run_slice(0);
+    w = 1;
+    while w < vcpus {
+        join_thread(&MEM_CTIDS[w]);
+        w += 1;
+    }
+
+    let dt_cyc = rdtsc_ordered().saturating_sub(t0_cyc);
+    let dt_ns = clock_monotonic_ns().saturating_sub(t0_ns);
+
+    if MEM_ERRS.load(Ordering::Acquire) != 0 {
+        return (84, 0);
+    }
+
+    format_ok_line(
+        result_buf,
+        b"mem_thp",
+        vcpus,
+        dt_ns,
+        dt_cyc,
+        total_pages as u64,
+        (total_pages * PAGE_SIZE) as u64,
+        0,
+        MEM_DIGEST.load(Ordering::Acquire),
+        MEM_CPUS.load(Ordering::Acquire),
+        None,
+    )
+}
+
+// ── 5d. futex_synch: 64B-aligned futex baton ring across vCPUs ───────────
+
+#[repr(align(64))]
+struct AlignedFutex(AtomicI32);
+
+static FTX_STACKS: [AtomicUsize; MAX_VCPUS] = [const { AtomicUsize::new(0) }; MAX_VCPUS];
+static FTX_PTIDS: [AtomicI32; MAX_VCPUS] = [const { AtomicI32::new(0) }; MAX_VCPUS];
+static FTX_CTIDS: [AtomicI32; MAX_VCPUS] = [const { AtomicI32::new(0) }; MAX_VCPUS];
+static FTX_SLOTS: [AlignedFutex; MAX_VCPUS] =
+    [const { AlignedFutex(AtomicI32::new(-1)) }; MAX_VCPUS];
+
+static FTX_VCPUS: AtomicUsize = AtomicUsize::new(1);
+static FTX_TOTAL: AtomicUsize = AtomicUsize::new(0);
+static FTX_GO: AtomicU32 = AtomicU32::new(0);
+static FTX_DIGEST: AtomicU64 = AtomicU64::new(0);
+static FTX_CPUS: AtomicU32 = AtomicU32::new(0);
+
+fn ftx_run_slice(tid: usize) {
+    let vcpus = FTX_VCPUS.load(Ordering::Acquire);
+    let total = FTX_TOTAL.load(Ordering::Acquire);
+
+    FTX_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+
+    let mut local_digest = 0u64;
+    if vcpus == 1 {
+        let mut step = 0usize;
+        while step < total {
+            FTX_SLOTS[0].0.store(step as i32, Ordering::Release);
+            futex_wake(&FTX_SLOTS[0].0, 1);
+            futex_wait(&FTX_SLOTS[0].0, -1);
+            local_digest ^= mix64((step as u64) ^ 0xf07e_2026_0006);
+            step += 1;
+        }
+    } else {
+        let mut step = tid;
+        while step < total {
+            loop {
+                let cur = FTX_SLOTS[tid].0.load(Ordering::Acquire);
+                if cur == step as i32 {
+                    break;
+                }
+                futex_wait(&FTX_SLOTS[tid].0, cur);
+            }
+            local_digest ^= mix64((step as u64) ^ 0xf07e_2026_0006);
+            FTX_SLOTS[tid].0.store(-1, Ordering::Release);
+            if step + 1 < total {
+                let next = (tid + 1) % vcpus;
+                FTX_SLOTS[next].0.store((step + 1) as i32, Ordering::Release);
+                futex_wake(&FTX_SLOTS[next].0, 1);
+            }
+            step += vcpus;
+        }
+    }
+
+    FTX_CPUS.fetch_or(1u32 << current_cpu(vcpus), Ordering::AcqRel);
+    FTX_DIGEST.fetch_xor(local_digest, Ordering::AcqRel);
+}
+
+extern "C" fn ftx_worker_entry(tid: usize) -> ! {
+    let mut spins = 0u32;
+    loop {
+        let go = FTX_GO.load(Ordering::Acquire);
+        if go != 0 {
+            if go == 1 {
+                ftx_run_slice(tid);
+            }
+            exit_thread(0);
+        }
+        spin_loop();
+        spins += 1;
+        if spins > 2_000_000 {
+            yield_now();
+            spins = 0;
+        }
+    }
+}
+
+pub fn run_futex_synch(args: &[u8], result_buf: &mut [u8]) -> (i32, usize) {
+    let (a0, a1) = split_ws(args);
+    let Some(vcpus_u64) = parse_u64(a0) else {
+        return (85, 0);
+    };
+    let total = parse_u64(a1).unwrap_or(512) as usize;
+    let vcpus = vcpus_u64 as usize;
+    if !(1..=MAX_VCPUS).contains(&vcpus) || total == 0 || !total.is_multiple_of(vcpus) {
+        return (86, 0);
+    }
+
+    let mut w = 1usize;
+    while w < vcpus {
+        if ensure_stack(&FTX_STACKS[w], STACK_BYTES) == 0 {
+            return (87, 0);
+        }
+        w += 1;
+    }
+
+    w = 0;
+    while w < vcpus {
+        FTX_SLOTS[w]
+            .0
+            .store(if w == 0 { 0 } else { -1 }, Ordering::Release);
+        w += 1;
+    }
+
+    FTX_VCPUS.store(vcpus, Ordering::Release);
+    FTX_TOTAL.store(total, Ordering::Release);
+    FTX_GO.store(0, Ordering::Release);
+    FTX_DIGEST.store(0, Ordering::Release);
+    FTX_CPUS.store(0, Ordering::Release);
+
+    let t0_ns = clock_monotonic_ns();
+    let t0_cyc = rdtsc_ordered();
+
+    w = 1;
+    while w < vcpus {
+        if !spawn_thread(
+            &FTX_STACKS[w],
+            &FTX_PTIDS[w],
+            &FTX_CTIDS[w],
+            ftx_worker_entry,
+            w,
+        ) {
+            FTX_GO.store(2, Ordering::Release);
+            let mut j = 1;
+            while j < w {
+                join_thread(&FTX_CTIDS[j]);
+                j += 1;
+            }
+            return (88, 0);
+        }
+        w += 1;
+    }
+    FTX_GO.store(1, Ordering::Release);
+    ftx_run_slice(0);
+    w = 1;
+    while w < vcpus {
+        join_thread(&FTX_CTIDS[w]);
+        w += 1;
+    }
+
+    let dt_cyc = rdtsc_ordered().saturating_sub(t0_cyc);
+    let dt_ns = clock_monotonic_ns().saturating_sub(t0_ns);
+
+    format_ok_line(
+        result_buf,
+        b"futex_synch",
+        vcpus,
+        dt_ns,
+        dt_cyc,
+        total as u64,
+        0,
+        0,
+        FTX_DIGEST.load(Ordering::Acquire),
+        FTX_CPUS.load(Ordering::Acquire),
         None,
     )
 }
