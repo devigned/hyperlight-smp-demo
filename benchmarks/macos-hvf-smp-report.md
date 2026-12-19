@@ -29,8 +29,9 @@ paired with
 1. **1-to-1 `PausedMachine` v3 Live Move & CPython 3.12 Restore (`SNAPSHOT_CONTRACT = 19`):**
    `153292cc` + `87f10b19` extends `PausedMachine` v3 (`move_smp`,
    `pause_smp`, `resume_paused_smp`, `restore_paused_smp`) to Apple Silicon HVF,
-   capturing per-vCPU `arm64` general/FP-SIMD/system registers, virtual timer
-   state, and `GICv3` distributor/redistributor state while tearing down the
+   capturing per-vCPU `arm64` general/FP-SIMD/system registers, conditional PAC
+   keys, `mach_absolute_time`-anchored `vtimer_offset` / `vtimer_mask`, and
+   `VcpuIpiControl` paravirtual interrupt state while tearing down the
    source `hv_vm` before creating the destination `hv_vm` within macOS's
    single-VM-per-process rule. On `move` (`32 MiB` scratch), `2, 4, 8`-vCPU
    `Move In-Place` completes in
