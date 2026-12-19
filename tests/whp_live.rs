@@ -21,7 +21,7 @@ async fn whp_x86_64_smp_executes_suites_and_rejects_live_move() {
         cpus: vec![1, 2],
         iterations: 2,
         move_iterations: 1,
-        scratch_mb: 128,
+        scratch_mb: 256,
         move_scratch_mb: 32,
         cpl0_kernel: None,
         up_kernel: None,
