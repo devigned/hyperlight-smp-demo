@@ -14,14 +14,14 @@ Measured end-to-end multi-vCPU performance across `1, 2, 4, 8` vCPUs on Windows
 - **Compiler:** `rustc 1.100.1` (`x86_64-pc-windows-msvc`, `--release --features whp-smp`)
 - **CPython Initrd (`linux/amd64`):** `python-conformance.cpio` (`71,410,688` B / `68.1 MiB`, SHA-256 `2e399c8770cc263d2bc2f7740d70eac0938bb715dfbaab50bf5c06b5cebdfa31`)
 
-| Component | Revision / Artifact |
-|---|---|
-| `devigned/hyperlight-unikraft` | `acd9b2937207728e9e1d2edc87748a4e7b67dd00` |
-| `devigned/hyperlight` | `81788c964ad1cf6c536443e4ef53c30595775015` |
-| `devigned/unikraft` | `eafcc05e231ed816bf3d6ba9ee529d294e5714d7` |
-| `devigned/app-elfloader` | `3882accb0891d2afbe7a700eb5c12d41712f961c` |
-| `elfloader_hyperlight-x86_64` | `8ab82ae8…` (`1,126,360` B) |
-| `smp_showcase_guest-x86_64` | `3ea1cae4…` (`79,416` B, static-PIE `#![no_std]`) |
+| Component | Pinned Revision / Artifact | Measured Run Revision / Artifact |
+|---|---|---|
+| `devigned/hyperlight-unikraft` | `df4029f7fc1a5b82e71cc50170c0f9ab00b51e48` (`v0.22.1`) | `acd9b2937207728e9e1d2edc87748a4e7b67dd00` |
+| `devigned/hyperlight` | `b278174ddeb97ea83becc3b7becf66a56c80e153` | `81788c964ad1cf6c536443e4ef53c30595775015` |
+| `devigned/unikraft` | `7037d6200ce44635edc9ff0ecd72dde2c418881b` (`0`-byte diff) | `eafcc05e231ed816bf3d6ba9ee529d294e5714d7` |
+| `devigned/app-elfloader` | `9aa48144ef31366d1b87a0b5c29acc6404466dc0` (`0`-byte diff) | `3882accb0891d2afbe7a700eb5c12d41712f961c` |
+| `elfloader_hyperlight-x86_64` | `76e041cb…` (`1,126,360` B) | `8ab82ae8…` (`1,126,360` B) |
+| `smp_showcase_guest-x86_64` | `3ea1cae4…` (`79,416` B, static-PIE `#![no_std]`) | `3ea1cae4…` (`79,416` B, static-PIE `#![no_std]`) |
 
 ## Architectural Properties on Windows WHP
 

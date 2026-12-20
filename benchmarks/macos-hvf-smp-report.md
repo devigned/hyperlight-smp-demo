@@ -15,14 +15,14 @@ paired with
 - **Compiler:** `rustc 1.100.1` (`--release --features hvf-smp`)
 - **CPython Initrd (`linux/arm64`):** `python-conformance.cpio` (`73,684,480` B / `70.3 MiB`, SHA-256 `bfc633044076e0f03398872fcc705215539ee0b0b1b4d1a79345f30147f5f95d`)
 
-| Component | Revision / Artifact |
-|---|---|
-| `devigned/hyperlight-unikraft` | `acd9b2937207728e9e1d2edc87748a4e7b67dd00` |
-| `devigned/hyperlight` | `81788c964ad1cf6c536443e4ef53c30595775015` |
-| `devigned/unikraft` | `eafcc05e231ed816bf3d6ba9ee529d294e5714d7` |
-| `devigned/app-elfloader` | `3882accb0891d2afbe7a700eb5c12d41712f961c` |
-| `elfloader_hyperlight-arm64` | `052cd1b3…` (`1,286,368` B) |
-| `smp_showcase_guest-aarch64` | `f8a921f1…` (`76,344` B, static-PIE `#![no_std]`) |
+| Component | Pinned Revision / Artifact | Measured Run Revision / Artifact |
+|---|---|---|
+| `devigned/hyperlight-unikraft` | `df4029f7fc1a5b82e71cc50170c0f9ab00b51e48` (`v0.22.1`) | `acd9b2937207728e9e1d2edc87748a4e7b67dd00` |
+| `devigned/hyperlight` | `b278174ddeb97ea83becc3b7becf66a56c80e153` | `81788c964ad1cf6c536443e4ef53c30595775015` |
+| `devigned/unikraft` | `7037d6200ce44635edc9ff0ecd72dde2c418881b` (`0`-byte diff) | `eafcc05e231ed816bf3d6ba9ee529d294e5714d7` |
+| `devigned/app-elfloader` | `9aa48144ef31366d1b87a0b5c29acc6404466dc0` (`0`-byte diff) | `3882accb0891d2afbe7a700eb5c12d41712f961c` |
+| `elfloader_hyperlight-arm64` | `093302d5…` (`1,286,368` B) | `052cd1b3…` (`1,286,368` B) |
+| `smp_showcase_guest-aarch64` | `f8a921f1…` (`76,344` B, static-PIE `#![no_std]`) | `f8a921f1…` (`76,344` B, static-PIE `#![no_std]`) |
 
 ## Architectural Properties on Apple Silicon HVF
 

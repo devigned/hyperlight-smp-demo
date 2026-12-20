@@ -3,9 +3,12 @@
 Side-by-side multi-vCPU performance, residency-filtered `PausedMachine` v3 live
 migration, shared-`CR3` TLB quarantine, idle-CPU wake placement, `O(1)` `ramfs`
 / single-walk `ukcpio` cold boot, and `HostSockRing` TCP telemetry across all
-four Hyperlight + Unikraft SMP backends (`1, 2, 4, 8` vCPUs), measured at
-`devigned/hyperlight-unikraft` `acd9b293`, `devigned/hyperlight` `81788c96`,
-`devigned/unikraft` `eafcc05e`, and `devigned/app-elfloader` `3882accb`:
+four Hyperlight + Unikraft SMP backends (`1, 2, 4, 8` vCPUs), pinned at
+`devigned/hyperlight-unikraft` `df4029f7` (`v0.22.1`), `devigned/hyperlight`
+`b278174d`, `devigned/unikraft` `7037d620`, and `devigned/app-elfloader`
+`9aa48144` (measured at `acd9b293` / `81788c96` / `eafcc05e` / `3882accb`;
+`unikraft` `7037d620` and `app-elfloader` `9aa48144` have `0`-byte source diffs
+against `eafcc05e` and `3882accb`):
 
 - **Linux `x86_64` KVM:** [`benchmarks/kvm-smp-report.md`](kvm-smp-report.md)
 - **Linux `x86_64` MSHV:** [`benchmarks/mshv-smp-report.md`](mshv-smp-report.md)
@@ -17,12 +20,14 @@ four Hyperlight + Unikraft SMP backends (`1, 2, 4, 8` vCPUs), measured at
 All three `x86_64` hypervisors (`Linux KVM`, `Linux MSHV`, and `Windows WHP`)
 were measured on the same cloud hardware SKU (`4` physical cores / `8` SMT
 hardware threads, `INTEL(R) XEON(R) PLATINUM 8573C`), executing the identical Unikraft
-SMP `elfloader` (`8ab82ae8…`, `1,126,360` B) and static-PIE
+SMP `elfloader` (`8ab82ae8…`, `1,126,360` B; deterministic `v0.22.1` rebuild
+`76e041cb…`, `1,126,360` B) and static-PIE
 `x86_64` guest machine code (`3ea1cae4…`, `79,416` B).
 `macOS HVF` was measured natively on `Apple M1 Max` (`10` physical
 cores: `8` performance + `2` efficiency, no SMT) executing the `aarch64` build
 of the same `#![no_std]` guest source (`f8a921f1…`, `76,344` B)
-on `elfloader` `052cd1b3…` (`1,286,368` B).
+on `elfloader` `052cd1b3…` (`1,286,368` B; deterministic `v0.22.1` rebuild
+`093302d5…`, `1,286,368` B).
 
 | Dimension | Linux `x86_64` KVM | Linux `x86_64` MSHV | Windows `x86_64` WHP | macOS `aarch64` HVF |
 |---|---|---|---|---|

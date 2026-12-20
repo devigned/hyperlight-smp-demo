@@ -2,7 +2,8 @@
 
 Measured end-to-end performance comparison across `1, 2, 4, 8` vCPUs on Linux
 x86-64 KVM (`enable_apicv=N`), comparing the stopped-machine correctness
-baseline against the `acd9b293` multi-vCPU host/guest stack. For
+baseline against the `df4029f7` (`v0.22.1`, measured at `acd9b293`) multi-vCPU
+host/guest stack. For
 side-by-side comparison with Linux MSHV, Windows WHP, and macOS HVF, see
 [`benchmarks/cross-platform-smp-comparison.md`](cross-platform-smp-comparison.md).
 
@@ -14,14 +15,14 @@ side-by-side comparison with Linux MSHV, Windows WHP, and macOS HVF, see
 - **CPython Initrd (Baseline):** `python-conformance.cpio` (`71,412,736` B, SHA-256 `c355a2cf5d2eeb83fa278c288090c9520843d2f28224d9260f7c9eb93b3a5330`)
 - **CPython Initrd (Optimized):** `python-conformance.cpio` (`71,410,688` B, SHA-256 `2e399c8770cc263d2bc2f7740d70eac0938bb715dfbaab50bf5c06b5cebdfa31`)
 
-| Component | Baseline Revision | Optimized Revision |
-|---|---|---|
-| `devigned/hyperlight-unikraft` | `91f27a00f019ec431f8bbc97c39eb4869753ffeb` | `acd9b2937207728e9e1d2edc87748a4e7b67dd00` |
-| `devigned/hyperlight` | `6dac532ab75e7ca8f02220cafa52df80246d9d37` | `81788c964ad1cf6c536443e4ef53c30595775015` |
-| `devigned/unikraft` | `d78e7f834eafe14af819455ed0d649489e8d9d5e` | `eafcc05e231ed816bf3d6ba9ee529d294e5714d7` |
-| `devigned/app-elfloader` | `36b0fd40c80e1cdef4a98bc2dd91a70f2f944655` | `3882accb0891d2afbe7a700eb5c12d41712f961c` |
-| `elfloader_hyperlight-x86_64` | `084f73dc…` (`978,504` B) | `8ab82ae8…` (`1,126,360` B) |
-| `smp_showcase_guest-x86_64` | `3dfcaad4…` (`51,344` B) | `3ea1cae4…` (`79,416` B, adds opt-in diagnostic controls) |
+| Component | Baseline Revision | Measured Optimized Revision | Pinned Revision |
+|---|---|---|---|
+| `devigned/hyperlight-unikraft` | `91f27a00f019ec431f8bbc97c39eb4869753ffeb` | `acd9b2937207728e9e1d2edc87748a4e7b67dd00` | `df4029f7fc1a5b82e71cc50170c0f9ab00b51e48` (`v0.22.1`) |
+| `devigned/hyperlight` | `6dac532ab75e7ca8f02220cafa52df80246d9d37` | `81788c964ad1cf6c536443e4ef53c30595775015` | `b278174ddeb97ea83becc3b7becf66a56c80e153` |
+| `devigned/unikraft` | `d78e7f834eafe14af819455ed0d649489e8d9d5e` | `eafcc05e231ed816bf3d6ba9ee529d294e5714d7` | `7037d6200ce44635edc9ff0ecd72dde2c418881b` (`0`-byte diff) |
+| `devigned/app-elfloader` | `36b0fd40c80e1cdef4a98bc2dd91a70f2f944655` | `3882accb0891d2afbe7a700eb5c12d41712f961c` | `9aa48144ef31366d1b87a0b5c29acc6404466dc0` (`0`-byte diff) |
+| `elfloader_hyperlight-x86_64` | `084f73dc…` (`978,504` B) | `8ab82ae8…` (`1,126,360` B) | `76e041cb…` (`1,126,360` B) |
+| `smp_showcase_guest-x86_64` | `3dfcaad4…` (`51,344` B) | `3ea1cae4…` (`79,416` B, adds opt-in diagnostic controls) | `3ea1cae4…` (`79,416` B) |
 
 ## Architectural Optimizations Evaluated
 

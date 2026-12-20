@@ -200,7 +200,8 @@ Compare a candidate run against a saved baseline:
 ## Dependencies
 
 Pinned upstream revisions:
-- `devigned/hyperlight-unikraft` (`acd9b2937207728e9e1d2edc87748a4e7b67dd00`)
-- `devigned/hyperlight` (`81788c964ad1cf6c536443e4ef53c30595775015`)
-- `devigned/unikraft` (`eafcc05e231ed816bf3d6ba9ee529d294e5714d7`)
-- `devigned/app-elfloader` (`3882accb0891d2afbe7a700eb5c12d41712f961c`)
+- `devigned/hyperlight-unikraft` (`df4029f7fc1a5b82e71cc50170c0f9ab00b51e48`, `v0.22.1`)
+- `devigned/hyperlight` (`b278174ddeb97ea83becc3b7becf66a56c80e153`)
+- `devigned/unikraft` (`7037d6200ce44635edc9ff0ecd72dde2c418881b`; `0`-byte source diff vs. `eafcc05e231ed816bf3d6ba9ee529d294e5714d7`)
+- `devigned/app-elfloader` (`9aa48144ef31366d1b87a0b5c29acc6404466dc0`; `0`-byte source diff vs. `3882accb0891d2afbe7a700eb5c12d41712f961c`)
+- Deterministic `v0.22.1` SMP `elfloader` kernels: `x86_64` `76e041cb…` (`1,126,360` B), `arm64` `093302d5…` (`1,286,368` B)
