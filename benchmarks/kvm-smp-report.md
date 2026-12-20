@@ -2,7 +2,7 @@
 
 Measured end-to-end performance comparison across `1, 2, 4, 8` vCPUs on Linux
 x86-64 KVM (`enable_apicv=N`), comparing the stopped-machine correctness
-baseline against the `smp/perf-v7` multi-vCPU host/guest stack. For
+baseline against the `acd9b293` multi-vCPU host/guest stack. For
 side-by-side comparison with Linux MSHV, Windows WHP, and macOS HVF, see
 [`benchmarks/cross-platform-smp-comparison.md`](cross-platform-smp-comparison.md).
 
@@ -16,160 +16,157 @@ side-by-side comparison with Linux MSHV, Windows WHP, and macOS HVF, see
 
 | Component | Baseline Revision | Optimized Revision |
 |---|---|---|
-| `devigned/hyperlight-unikraft` | `91f27a00f019ec431f8bbc97c39eb4869753ffeb` | `153292cc27269c15ccbcae591b20fe1c1c1c4bb4` |
-| `devigned/hyperlight` | `6dac532ab75e7ca8f02220cafa52df80246d9d37` | `87f10b19514e6131e6b73c07e2ba8ca88f106adf` |
-| `devigned/unikraft` | `d78e7f834eafe14af819455ed0d649489e8d9d5e` | `f432a512131c923422a7addca599a05fcc8a136d` |
+| `devigned/hyperlight-unikraft` | `91f27a00f019ec431f8bbc97c39eb4869753ffeb` | `acd9b2937207728e9e1d2edc87748a4e7b67dd00` |
+| `devigned/hyperlight` | `6dac532ab75e7ca8f02220cafa52df80246d9d37` | `81788c964ad1cf6c536443e4ef53c30595775015` |
+| `devigned/unikraft` | `d78e7f834eafe14af819455ed0d649489e8d9d5e` | `eafcc05e231ed816bf3d6ba9ee529d294e5714d7` |
 | `devigned/app-elfloader` | `36b0fd40c80e1cdef4a98bc2dd91a70f2f944655` | `3882accb0891d2afbe7a700eb5c12d41712f961c` |
-| `elfloader_hyperlight-x86_64` | `084f73dc…` (`978,504` B) | `a949bd75…` (`1,114,072` B) |
+| `elfloader_hyperlight-x86_64` | `084f73dc…` (`978,504` B) | `8ab82ae8…` (`1,126,360` B) |
 | `smp_showcase_guest-x86_64` | `3dfcaad4…` (`51,344` B) | `3ea1cae4…` (`79,416` B, adds opt-in diagnostic controls) |
 
 ## Architectural Optimizations Evaluated
 
-1. **`100 µs` Hot-Poll `HostSockRing` Engine & `15 µs` `epoll_wait` Spin (`SNAPSHOT_CONTRACT = 19`):**
-   `Net::stream_kick` pumps TX and opportunistic RX inline and arms a `100 µs`
-   `OFF_HOST_TX_ACTIVE = 1` hot-poll window on `hl-smp-reactor` during active
-   multi-vCPU steps (`SeqCst` Dekker cool-down on expiry or step exit), paired
-   with `15 µs` (`24 × pause + ukplat_smp_poll`) `epoll_poll_hostsock` spinning
-   in Unikraft `uk_sys_epoll_pwait2` and multi-slice `hs_ring_send_iov`. On
-   `net-tcp-pingpong` (`256` sequential `1,024`-byte request-response TCP
-   frames/iter), `153292cc` cuts `VirtqNotify` exits relative to `c7f08785`
-   by **`-61.5% / -36.8% / -7.3%`**
-   on `2 / 4 / 8` vCPUs (`2256 -> 868`,
-   `2432 -> 1538`,
-   `2780 -> 2576`),
-   reaching **`18964.03 frames/s`** at `4` vCPUs
-   and speeding up `1` vCPU by **`1.18x`**
-   (`16.051 -> 13.603 ms`,
-   `18823.95 frames/s`). Pipelined `net-tcp`
-   reaches **`127413.34 frames/s` (`248.85 MiB/s`)**
-   at `1` vCPU and improves `2, 4, 8`-vCPU p50 latency to
-   `3.205 / 3.518 / 4.796 ms`
-   (`1.07x / 1.04x / 1.10x` vs. `c7f08785`).
-2. **Scoped `2 MiB` Opportunistic Anonymous THP & `futex` Contention:**
-   On `mem` (`64 MiB` `>= 8 MiB`/worker `mmap` + `16,384` page touches + `munmap`),
-   `2, 4, 8`-vCPU p50 holds at
-   `1.785 / 1.359 / 1.777 ms`,
-   peaking at **`42662.63 MiB/s`** at `4` vCPUs (while `1`-vCPU
-   preserves `4 KiB` faults at `31.061 ms` and `snapshot-restore`
-   runs in `1.350 ms`). On `2`-vCPU `futex`,
-   p50 latency improves **`2.24x`**
-   vs. `c7f08785` (`25.696 -> 11.476 ms`,
-   `KVM Exits` `-39.9%`).
-3. **KVM Steal-Time Preemption Yield, Broadcast Shared-PT Shootdowns, & `pipeline` Scaling:**
-   Combining `MSR_KVM_STEAL_TIME` (`0x4b56_4d03`) + `KVM_HC_SCHED_YIELD` (`11`),
-   `4..64 KiB` VMA recycling, zero-lock syscall-exit signals, spinlock `pipe.c`
-   rings, and conservative broadcast (`~0ULL`) shared-PT shootdowns during
-   `vfork`/`execve` page-table teardown delivers `13.330 ms`
-   p50 on `8`-vCPU `pipeline` (**`12.24x`**
-   faster than the stopped-machine baseline `163.107 ms`,
-   `KVM Exits` `-56.0%`,
-   host CPU `-91.4%`),
-   while `pipeline-pipe` scales positively across `2, 4, 6, 8` vCPUs
-   (`1.20x / 1.59x / 1.57x / 1.51x`,
-   peaking at **`8864.29 pipelines/s`** at `4`v).
-4. **Compute, Work Stealing, `hostio`, UDP `net`, & Dormant-AP Elision:**
-   `compute` scales `1.94x / 3.84x / 5.87x`
-   (`2575.62 Mops/s` at `8`v, `-15.4%`
-   fewer `KVM Exits` than `c7f08785`), and `skew` scales
-   `1.91x / 3.74x / 6.50x`
-   (`2896.17 Mops/s`, `-30.6%`
-   fewer `KVM Exits` than `c7f08785`). `hostio` scales
-   `1.15x / 1.48x / 1.42x`
-   (peaking at `18732.12 ops/s` / `292.69 MiB/s` at `4`v;
-   `29.48x` vs. baseline at `8`v),
-   UDP `net` scales `2.28x / 2.42x / 2.01x`
-   (`30235.69 dgrams/s` at `4`v; `30.22x` vs. baseline at `8`v),
-   and `idle-step` runs in `0.020–0.030 ms` p50
-   (`40.86x` faster at `8`v).
-5. **Backend-Neutral `PausedMachine` v3 (`move` & `python-boot`):**
-   Upgrades live migration and cold restore to `PausedMachine` v3 (`PAUSED_MACHINE_FORMAT_VERSION = 3`).
-   On `move` (`32 MiB` scratch), in-place live move p50 runs in **sub-`25 ms` across
-   all vCPU counts (`23.979 / 22.855 / 24.713 ms`
-   at `2 / 4 / 8`v)**, cold restore p50 runs in
-   `14.215–16.573 ms`, and `8`v
-   `move` host CPU drops `-56.1%`
-   vs. `c7f08785`. On `2, 4, 8`-vCPU `python-boot`, cold-boot p50 runs in
-   `274.768 / 280.631 / 281.185 ms`
-   (`1.81x / 1.76x / 1.77x`
-   vs. baseline) and `Restore Cold` completes in
-   `63.453 / 63.583 / 65.358 ms`
-   (`78.2%–78.5%` sparse RAM saved).
+1. **Shared-`CR3` `x86_64` VMA TLB Quarantine, Sole-Owner `mprotect`, & Retained Upper Page Tables:**
+   `unikraft` `eafcc05e` quarantines unmapped sole-owner and exiting anonymous,
+   stack, and read-only shared VMAs (`<= 64` VMAs / `32 MiB`) under local
+   `invlpg` or `ukplat_smp_flush_local()`, retains emptied user L0/L1/L2 page
+   tables across `2 MiB` THP unmaps, and drains deferred remote shootdowns on
+   watermark or piggyback `full_flush_seq`. Relative to `153292cc`, `2, 4, 6, 8`-vCPU
+   `pipeline-exec` cuts `KVM Exits` by
+   **`-24.1% / -17.3% / -11.3% / -10.5%`**
+   (`5757 -> 4367`,
+   `11230 -> 9289`,
+   `16364 -> 14511`,
+   `20686 -> 18519`)
+   and speeds up p50 latency **`1.14x / 1.18x / 1.05x / 1.10x`**.
+   In `--suite all`, `2, 4, 8`-vCPU `pipeline` cuts `KVM Exits`
+   `-15.2% / -10.1% / -8.1%`
+   vs. `153292cc`, reaching **`12.741 ms`** at `8` vCPUs
+   (**`12.80x`** faster than
+   baseline `163.107 ms`, `KVM Exits`
+   `-59.6%`,
+   host CPU `-91.8%`).
+2. **Residency-Filtered `PausedMachine` v3 (`/proc/self/pagemap` Skip + Memoized SHA-256):**
+   `hyperlight` `81788c96` skips unpopulated scratch pages via `/proc/self/pagemap`
+   during `PausedMachine` capture/restore and memoizes sparse blob SHA-256
+   digests across repeated moves/restores. Relative to `153292cc`, `2, 4, 8`-vCPU
+   `move` speeds up epoch p50 by
+   **`1.39x / 1.37x / 1.37x`**
+   (`23.931 / 25.556 / 27.187 ms`),
+   cutting `Capture` p50 `-23.1% / -20.5% / -20.6%`,
+   `Resume In-Place` **`-59.1% / -58.6% / -57.2%`**
+   (`3.563–4.662 ms`), and
+   `Restore Cold` **`-35.0% / -34.2% / -37.8%`**
+   (`9.246–10.314 ms`).
+   On `2, 4, 8`-vCPU `python-boot`, `Restore Cold` drops to
+   **`24.487 / 26.515 / 24.982 ms`**
+   (`-61.4% / -58.3% / -61.8%` vs. `153292cc`,
+   **`9.03x–10.00x` faster** than cold boot).
+3. **Idle-CPU Wake Placement (`schedcoop_wake_place`), `8 µs` Pre-Park Poll, & `HostSockRing` TCP:**
+   Placing woken threads directly onto unparked idle CPUs (`0` IPIs when an AP
+   is spinning) and polling `8 µs` pre-park speeds up `2`-vCPU `futex` by
+   **`9.97x`** vs. `153292cc`
+   (`11.476 -> 1.151 ms`,
+   `KVM Exits` **`12901 -> 1612 (-87.5%)`**,
+   host CPU `-85.6%`),
+   speeds up `2, 4, 8`-vCPU `net-tcp-pingpong` by
+   `1.12x / 1.04x / 1.06x`
+   (peaking at **`19660.68 frames/s`** at `4`v),
+   and improves `2`-vCPU `hostio` by `1.13x`
+   (`KVM Exits` `-22.4%`).
+4. **`O(1)` `ramfs` FNV-1a Dentry Hash & Single-Walk `ukcpio` Cold Boot (`python-boot`):**
+   Replacing linear `ramfs` directory scans with an open-chained FNV-1a hash
+   table and extracting CPIO entries in a single path walk (`vfscore_fchmod` +
+   descriptor `utimensat`) speeds up `1, 2, 4, 8`-vCPU `python-boot` relative to
+   `153292cc` by
+   **`1.27x / 1.18x / 1.17x / 1.13x`**
+   (`197.108 / 232.224 / 239.406 / 249.889 ms` —
+   **`1.79x / 2.14x / 2.07x / 2.00x`**
+   faster than the stopped-machine baseline).
+5. **Compute, Work Stealing, `2 MiB` THP, & Quiescent Step Overhead:**
+   `compute` scales `1.91x / 3.77x / 5.83x`
+   (`2568.01 Mops/s` at `8`v), `skew` scales
+   `1.91x / 3.72x / 6.33x`
+   (`2814.30 Mops/s`), `mem` (`64 MiB` `2 MiB` THP) reaches
+   `33091.11 MiB/s` at `4`v, UDP `net` peaks at
+   `28617.89 dgrams/s` (`2.85x` at `4`v;
+   `29.55x` vs. baseline at `8`v),
+   and `idle-step` holds `8` KVM exits (`0.020–0.031 ms` p50).
 
 ---
 
-## Optimized Suite Measurements (`153292cc` + `87f10b19` + `f432a512` + `3882accb`)
+## Optimized Suite Measurements (`acd9b293` + `81788c96` + `eafcc05e` + `3882accb`)
 
 ### Latency, Throughput, and Multi-vCPU Scaling
 
 | Suite | vCPUs | Iters | min (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Throughput | MiB/s | Scale vs 1v | CPUs | Digest |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
-| `compute` | 1 | 8 | 98.015 | 98.094 | 99.147 | 99.147 | 438.58 Mops/s | 10.16 | 1.00x | `0x1` | `0xefde3c691f226b7d` |
-| `compute` | 2 | 8 | 50.258 | 50.675 | 50.895 | 50.895 | 851.85 Mops/s | 19.74 | 1.94x | `0x3` | `0xefde3c691f226b7d` |
-| `compute` | 4 | 8 | 25.489 | 25.514 | 25.816 | 25.816 | 1686.06 Mops/s | 39.07 | 3.84x | `0xf` | `0xefde3c691f226b7d` |
-| `compute` | 8 | 8 | 16.207 | 16.685 | 17.919 | 17.919 | 2575.62 Mops/s | 59.68 | 5.87x | `0xff` | `0xefde3c691f226b7d` |
-| `skew` | 1 | 8 | 210.608 | 210.907 | 212.674 | 212.674 | 445.24 Mops/s | 11.24 | 1.00x | `0x1` | `0x6af822981da6d9f6` |
-| `skew` | 2 | 8 | 110.288 | 110.487 | 111.666 | 111.666 | 850.22 Mops/s | 21.47 | 1.91x | `0x3` | `0x6af822981da6d9f6` |
-| `skew` | 4 | 8 | 56.363 | 56.506 | 56.596 | 56.596 | 1664.60 Mops/s | 42.03 | 3.74x | `0xf` | `0x6af822981da6d9f6` |
-| `skew` | 8 | 8 | 32.245 | 32.345 | 33.402 | 33.402 | 2896.17 Mops/s | 73.12 | 6.50x | `0xff` | `0x6af822981da6d9f6` |
-| `pipeline` | 1 | 8 | 5.629 | 5.652 | 5.718 | 5.718 | 2821.10 pipelines/s | 88.16 | 1.00x | `0x1` | `0x80805fbe82324911` |
-| `pipeline` | 2 | 8 | 11.629 | 11.697 | 12.112 | 12.112 | 1358.78 pipelines/s | 42.46 | 0.48x | `0x3` | `0x80805fbe82324911` |
-| `pipeline` | 4 | 8 | 10.873 | 10.993 | 11.450 | 11.450 | 1446.69 pipelines/s | 45.21 | 0.51x | `0xf` | `0x80805fbe82324911` |
-| `pipeline` | 8 | 8 | 12.896 | 13.330 | 13.955 | 13.955 | 1193.23 pipelines/s | 37.29 | 0.42x | `0xff` | `0x80805fbe82324911` |
-| `hostio` | 1 | 8 | 4.995 | 5.033 | 5.076 | 5.076 | 12694.26 ops/s | 198.35 | 1.00x | `0x1` | `0x53e7bd1dbb0a6f49` |
-| `hostio` | 2 | 8 | 4.189 | 4.351 | 4.538 | 4.538 | 14559.85 ops/s | 227.50 | 1.15x | `0x3` | `0x53e7bd1dbb0a6f49` |
-| `hostio` | 4 | 8 | 2.979 | 3.274 | 3.893 | 3.893 | 18732.12 ops/s | 292.69 | 1.48x | `0xf` | `0x53e7bd1dbb0a6f49` |
-| `hostio` | 8 | 8 | 3.126 | 3.482 | 3.801 | 3.801 | 18075.36 ops/s | 282.43 | 1.42x | `0xff` | `0x53e7bd1dbb0a6f49` |
-| `net` | 1 | 8 | 4.821 | 4.904 | 5.243 | 5.243 | 12519.49 dgrams/s | 24.45 | 1.00x | `0x1` | `0x6d323ed640f25384` |
-| `net` | 2 | 8 | 1.917 | 2.114 | 3.552 | 3.552 | 28526.21 dgrams/s | 55.72 | 2.28x | `0x3` | `0x6d323ed640f25384` |
-| `net` | 4 | 8 | 1.696 | 1.857 | 3.717 | 3.717 | 30235.69 dgrams/s | 59.05 | 2.42x | `0xf` | `0x6d323ed640f25384` |
-| `net` | 8 | 8 | 2.068 | 2.398 | 3.251 | 3.251 | 25110.98 dgrams/s | 49.04 | 2.01x | `0xff` | `0x6d323ed640f25384` |
-| `idle-step` | 1 | 8 | 0.020 | 0.020 | 0.034 | 0.034 | 41291.39 steps/s | 0.00 | 1.00x | `0x1` | `0x600d5afecafe0001` |
-| `idle-step` | 2 | 8 | 0.027 | 0.027 | 0.035 | 0.035 | 33618.95 steps/s | 0.00 | 0.81x | `0x1` | `0x600d5afecafe0001` |
-| `idle-step` | 4 | 8 | 0.028 | 0.028 | 0.052 | 0.052 | 30713.71 steps/s | 0.00 | 0.74x | `0x1` | `0x600d5afecafe0001` |
-| `idle-step` | 8 | 8 | 0.029 | 0.030 | 0.058 | 0.058 | 27885.64 steps/s | 0.00 | 0.68x | `0x1` | `0x600d5afecafe0001` |
-| `move` | 2 | 24 | 22.703 | 33.183 | 42.220 | 46.615 | 30.84 moves/s | 61.68 | - | `0x3` | `0xbeddaeca547491e9` |
-| `move` | 4 | 24 | 21.178 | 35.025 | 42.542 | 44.846 | 30.10 moves/s | 60.19 | - | `0xf` | `0xbeddaeca547491e9` |
-| `move` | 8 | 24 | 23.392 | 37.370 | 46.778 | 53.307 | 27.57 moves/s | 55.15 | - | `0xff` | `0xbeddaeca547491e9` |
-| `python-boot` | 1 | 5 | 248.642 | 249.680 | 249.798 | 249.798 | 3.82 boots/s | 0.00 | 1.00x | `0x1` | `0x000000000000006e` |
-| `python-boot` | 2 | 5 | 271.978 | 274.768 | 276.330 | 276.330 | 3.51 boots/s | 0.00 | 0.92x | `0x3` | `0x000000000000006e` |
-| `python-boot` | 4 | 5 | 278.959 | 280.631 | 295.573 | 295.573 | 3.40 boots/s | 0.00 | 0.89x | `0xf` | `0x000000000000006e` |
-| `python-boot` | 8 | 5 | 280.871 | 281.185 | 308.667 | 308.667 | 3.37 boots/s | 0.00 | 0.88x | `0xff` | `0x000000000000006e` |
+| `compute` | 1 | 8 | 97.767 | 97.921 | 98.161 | 98.161 | 440.68 Mops/s | 10.21 | 1.00x | `0x1` | `0xefde3c691f226b7d` |
+| `compute` | 2 | 8 | 50.474 | 51.352 | 52.110 | 52.110 | 840.33 Mops/s | 19.47 | 1.91x | `0x3` | `0xefde3c691f226b7d` |
+| `compute` | 4 | 8 | 25.555 | 25.749 | 27.247 | 27.247 | 1662.53 Mops/s | 38.52 | 3.77x | `0xf` | `0xefde3c691f226b7d` |
+| `compute` | 8 | 8 | 16.161 | 16.843 | 17.048 | 17.048 | 2568.01 Mops/s | 59.51 | 5.83x | `0xff` | `0xefde3c691f226b7d` |
+| `skew` | 1 | 8 | 210.371 | 211.209 | 213.294 | 213.294 | 444.73 Mops/s | 11.23 | 1.00x | `0x1` | `0x6af822981da6d9f6` |
+| `skew` | 2 | 8 | 110.574 | 110.963 | 111.092 | 111.092 | 848.07 Mops/s | 21.41 | 1.91x | `0x3` | `0x6af822981da6d9f6` |
+| `skew` | 4 | 8 | 56.265 | 56.678 | 57.952 | 57.952 | 1655.24 Mops/s | 41.79 | 3.72x | `0xf` | `0x6af822981da6d9f6` |
+| `skew` | 8 | 8 | 32.126 | 32.214 | 36.682 | 36.682 | 2814.30 Mops/s | 71.05 | 6.33x | `0xff` | `0x6af822981da6d9f6` |
+| `pipeline` | 1 | 8 | 5.680 | 5.716 | 6.049 | 6.049 | 2773.33 pipelines/s | 86.67 | 1.00x | `0x1` | `0x80805fbe82324911` |
+| `pipeline` | 2 | 8 | 10.601 | 10.871 | 11.577 | 11.577 | 1459.06 pipelines/s | 45.60 | 0.53x | `0x3` | `0x80805fbe82324911` |
+| `pipeline` | 4 | 8 | 10.146 | 10.433 | 11.284 | 11.284 | 1509.75 pipelines/s | 47.18 | 0.54x | `0xf` | `0x80805fbe82324911` |
+| `pipeline` | 8 | 8 | 12.018 | 12.741 | 14.417 | 14.417 | 1241.46 pipelines/s | 38.80 | 0.45x | `0xff` | `0x80805fbe82324911` |
+| `hostio` | 1 | 8 | 5.306 | 5.323 | 5.464 | 5.464 | 11957.43 ops/s | 186.83 | 1.00x | `0x1` | `0x53e7bd1dbb0a6f49` |
+| `hostio` | 2 | 8 | 3.486 | 3.859 | 4.065 | 4.065 | 16747.15 ops/s | 261.67 | 1.40x | `0x3` | `0x53e7bd1dbb0a6f49` |
+| `hostio` | 4 | 8 | 2.943 | 3.131 | 4.011 | 4.011 | 18823.86 ops/s | 294.12 | 1.57x | `0xf` | `0x53e7bd1dbb0a6f49` |
+| `hostio` | 8 | 8 | 3.140 | 3.419 | 3.711 | 3.711 | 18617.41 ops/s | 290.90 | 1.56x | `0xff` | `0x53e7bd1dbb0a6f49` |
+| `net` | 1 | 8 | 4.953 | 6.247 | 6.813 | 6.813 | 10057.59 dgrams/s | 19.64 | 1.00x | `0x1` | `0x6d323ed640f25384` |
+| `net` | 2 | 8 | 2.162 | 2.279 | 4.452 | 4.452 | 24190.30 dgrams/s | 47.25 | 2.41x | `0x3` | `0x6d323ed640f25384` |
+| `net` | 4 | 8 | 1.614 | 1.929 | 4.468 | 4.468 | 28617.89 dgrams/s | 55.89 | 2.85x | `0xf` | `0x6d323ed640f25384` |
+| `net` | 8 | 8 | 2.319 | 2.452 | 2.792 | 2.792 | 25751.95 dgrams/s | 50.30 | 2.56x | `0xff` | `0x6d323ed640f25384` |
+| `idle-step` | 1 | 8 | 0.020 | 0.020 | 0.025 | 0.025 | 46032.57 steps/s | 0.00 | 1.00x | `0x1` | `0x600d5afecafe0001` |
+| `idle-step` | 2 | 8 | 0.027 | 0.027 | 0.034 | 0.034 | 33970.13 steps/s | 0.00 | 0.74x | `0x1` | `0x600d5afecafe0001` |
+| `idle-step` | 4 | 8 | 0.028 | 0.028 | 0.037 | 0.037 | 32528.52 steps/s | 0.00 | 0.71x | `0x1` | `0x600d5afecafe0001` |
+| `idle-step` | 8 | 8 | 0.030 | 0.031 | 0.053 | 0.053 | 27171.05 steps/s | 0.00 | 0.59x | `0x1` | `0x600d5afecafe0001` |
+| `move` | 2 | 24 | 19.252 | 23.931 | 29.083 | 35.732 | 41.10 moves/s | 82.20 | - | `0x3` | `0xbeddaeca547491e9` |
+| `move` | 4 | 24 | 20.911 | 25.556 | 30.894 | 31.356 | 38.44 moves/s | 76.89 | - | `0xf` | `0xbeddaeca547491e9` |
+| `move` | 8 | 24 | 22.193 | 27.187 | 32.607 | 33.329 | 36.10 moves/s | 72.19 | - | `0xff` | `0xbeddaeca547491e9` |
+| `python-boot` | 1 | 5 | 194.894 | 197.108 | 199.335 | 199.335 | 4.81 boots/s | 0.00 | 1.00x | `0x1` | `0x000000000000006e` |
+| `python-boot` | 2 | 5 | 231.350 | 232.224 | 233.577 | 233.577 | 4.15 boots/s | 0.00 | 0.86x | `0x3` | `0x000000000000006e` |
+| `python-boot` | 4 | 5 | 237.373 | 239.406 | 270.355 | 270.355 | 3.95 boots/s | 0.00 | 0.82x | `0xf` | `0x000000000000006e` |
+| `python-boot` | 8 | 5 | 248.635 | 249.889 | 250.713 | 250.713 | 3.88 boots/s | 0.00 | 0.81x | `0xff` | `0x000000000000006e` |
 
 ### Host Process CPU vs. KVM Hardware Exits vs. Host Steps
 
 | Suite | vCPUs | User+Sys CPU (ms) | CPU % Wall | Host Steps | Host CBs | KVM Exits | IO Exits | Halt Exits | IRQ Exits | Sig Exits | TLB Flush | PF Fixed |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `compute` | 1 | 787.43 | 100.0% | 8 | 0 | 846 | 8 | 0 | 838 | 0 | 0 | 0 |
-| `compute` | 2 | 789.69 | 194.8% | 8 | 0 | 912 | 48 | 0 | 824 | 0 | 1 | 0 |
-| `compute` | 4 | 787.15 | 384.4% | 8 | 0 | 1148 | 152 | 0 | 852 | 0 | 1 | 0 |
-| `compute` | 8 | 897.81 | 669.8% | 8 | 0 | 1942 | 275 | 0 | 1225 | 0 | 0 | 0 |
-| `skew` | 1 | 1690.38 | 100.0% | 8 | 0 | 1708 | 8 | 0 | 1700 | 0 | 0 | 0 |
-| `skew` | 2 | 1693.75 | 191.4% | 8 | 0 | 2032 | 133 | 0 | 1778 | 0 | 3 | 0 |
-| `skew` | 4 | 1701.58 | 376.4% | 8 | 0 | 2899 | 285 | 0 | 2122 | 0 | 0 | 0 |
-| `skew` | 8 | 1974.73 | 760.0% | 8 | 0 | 6006 | 518 | 0 | 3643 | 0 | 0 | 2 |
-| `pipeline` | 1 | 45.57 | 100.4% | 8 | 0 | 823 | 8 | 0 | 45 | 0 | 0 | 2 |
-| `pipeline` | 2 | 181.44 | 192.6% | 8 | 0 | 8365 | 2346 | 0 | 2000 | 0 | 1 | 6 |
-| `pipeline` | 4 | 321.11 | 362.9% | 8 | 0 | 14426 | 2779 | 0 | 3884 | 0 | 0 | 6 |
-| `pipeline` | 8 | 649.52 | 605.5% | 8 | 0 | 27322 | 6246 | 0 | 5928 | 0 | 2 | 6 |
-| `hostio` | 1 | 40.51 | 100.4% | 16 | 16 | 1578 | 1560 | 0 | 18 | 0 | 0 | 0 |
-| `hostio` | 2 | 64.66 | 183.9% | 15 | 16 | 2780 | 2033 | 0 | 101 | 4 | 0 | 0 |
-| `hostio` | 4 | 77.52 | 283.6% | 16 | 16 | 3148 | 2249 | 0 | 70 | 0 | 1 | 0 |
-| `hostio` | 8 | 115.29 | 407.0% | 15 | 16 | 4424 | 2796 | 0 | 147 | 0 | 5 | 0 |
-| `net` | 1 | 51.48 | 125.9% | 1058 | 0 | 1086 | 1075 | 0 | 11 | 0 | 0 | 0 |
-| `net` | 2 | 36.23 | 201.8% | 8 | 0 | 1310 | 1252 | 0 | 12 | 0 | 0 | 0 |
-| `net` | 4 | 49.88 | 294.5% | 8 | 0 | 1672 | 1518 | 0 | 20 | 0 | 8 | 0 |
-| `net` | 8 | 80.89 | 396.7% | 8 | 0 | 2238 | 1810 | 0 | 61 | 0 | 65 | 0 |
-| `idle-step` | 1 | 0.33 | 172.4% | 8 | 0 | 8 | 8 | 0 | 0 | 0 | 0 | 0 |
-| `idle-step` | 2 | 0.41 | 173.6% | 8 | 0 | 8 | 8 | 0 | 0 | 0 | 0 | 0 |
-| `idle-step` | 4 | 0.49 | 186.2% | 8 | 0 | 8 | 8 | 0 | 0 | 0 | 0 | 0 |
-| `idle-step` | 8 | 0.60 | 210.2% | 8 | 0 | 9 | 8 | 0 | 1 | 0 | 0 | 0 |
-| `move` | 2 | 753.92 | 85.1% | 25 | 0 | 15458 | 3283 | 0 | 3244 | 0 | 96 | 2469 |
-| `move` | 4 | 919.95 | 102.6% | 25 | 0 | 19334 | 2722 | 0 | 4498 | 0 | 193 | 2830 |
-| `move` | 8 | 1517.36 | 151.7% | 25 | 0 | 27043 | 3556 | 0 | 6656 | 0 | 432 | 3513 |
-| `python-boot` | 1 | 1256.61 | 95.9% | 5 | 0 | 26728 | 115 | 0 | 1068 | 0 | 10 | 25190 |
-| `python-boot` | 2 | 1386.15 | 97.4% | 5 | 0 | 8972 | 268 | 0 | 1308 | 0 | 20 | 5025 |
-| `python-boot` | 4 | 1445.62 | 98.4% | 5 | 0 | 10594 | 317 | 0 | 1364 | 0 | 40 | 6025 |
-| `python-boot` | 8 | 1472.86 | 99.3% | 5 | 0 | 13722 | 355 | 0 | 1453 | 0 | 86 | 8005 |
+| `compute` | 1 | 783.50 | 100.0% | 8 | 0 | 793 | 8 | 0 | 785 | 0 | 0 | 0 |
+| `compute` | 2 | 798.62 | 194.4% | 8 | 0 | 924 | 48 | 0 | 839 | 0 | 1 | 0 |
+| `compute` | 4 | 789.77 | 380.3% | 8 | 0 | 1160 | 155 | 0 | 857 | 0 | 1 | 0 |
+| `compute` | 8 | 896.50 | 666.8% | 8 | 0 | 2075 | 296 | 0 | 1221 | 0 | 0 | 0 |
+| `skew` | 1 | 1692.23 | 100.0% | 8 | 0 | 1719 | 8 | 0 | 1711 | 0 | 0 | 0 |
+| `skew` | 2 | 1695.99 | 191.1% | 8 | 0 | 1998 | 135 | 0 | 1753 | 0 | 0 | 0 |
+| `skew` | 4 | 1714.49 | 377.1% | 8 | 0 | 2879 | 283 | 0 | 2109 | 0 | 4 | 0 |
+| `skew` | 8 | 1990.14 | 744.3% | 8 | 0 | 7197 | 521 | 0 | 3605 | 0 | 0 | 2 |
+| `pipeline` | 1 | 46.36 | 100.4% | 8 | 0 | 823 | 8 | 0 | 45 | 0 | 0 | 2 |
+| `pipeline` | 2 | 168.26 | 191.8% | 8 | 0 | 7091 | 2002 | 0 | 1636 | 0 | 1 | 6 |
+| `pipeline` | 4 | 310.30 | 366.0% | 8 | 0 | 12965 | 2538 | 0 | 3416 | 0 | 2 | 6 |
+| `pipeline` | 8 | 618.49 | 599.9% | 8 | 0 | 25109 | 5824 | 0 | 5378 | 1 | 26 | 7 |
+| `hostio` | 1 | 42.99 | 100.4% | 16 | 16 | 1575 | 1560 | 0 | 15 | 0 | 0 | 0 |
+| `hostio` | 2 | 57.89 | 189.4% | 16 | 16 | 2158 | 1760 | 0 | 81 | 0 | 0 | 0 |
+| `hostio` | 4 | 78.57 | 288.9% | 12 | 16 | 2885 | 2108 | 0 | 78 | 0 | 2 | 0 |
+| `hostio` | 8 | 110.49 | 401.8% | 16 | 16 | 4066 | 2615 | 0 | 137 | 0 | 6 | 0 |
+| `net` | 1 | 61.14 | 120.1% | 1058 | 0 | 1091 | 1075 | 0 | 16 | 0 | 0 | 0 |
+| `net` | 2 | 41.62 | 196.6% | 8 | 0 | 1340 | 1274 | 0 | 17 | 0 | 1 | 0 |
+| `net` | 4 | 48.91 | 273.4% | 8 | 0 | 1537 | 1410 | 0 | 22 | 0 | 7 | 0 |
+| `net` | 8 | 77.41 | 389.4% | 8 | 0 | 2128 | 1733 | 0 | 51 | 0 | 49 | 0 |
+| `idle-step` | 1 | 0.31 | 176.6% | 8 | 0 | 8 | 8 | 0 | 0 | 0 | 0 | 0 |
+| `idle-step` | 2 | 0.41 | 175.4% | 8 | 0 | 8 | 8 | 0 | 0 | 0 | 0 | 0 |
+| `idle-step` | 4 | 0.48 | 195.2% | 8 | 0 | 8 | 8 | 0 | 0 | 0 | 0 | 0 |
+| `idle-step` | 8 | 0.65 | 219.7% | 8 | 0 | 8 | 8 | 0 | 0 | 0 | 0 | 0 |
+| `move` | 2 | 582.05 | 84.0% | 25 | 0 | 15390 | 3266 | 0 | 3219 | 1 | 97 | 2515 |
+| `move` | 4 | 748.42 | 103.3% | 25 | 0 | 19479 | 2752 | 0 | 4490 | 1 | 192 | 2866 |
+| `move` | 8 | 1699.81 | 199.9% | 25 | 0 | 27822 | 3563 | 0 | 7071 | 0 | 428 | 3543 |
+| `python-boot` | 1 | 993.89 | 95.6% | 5 | 0 | 26495 | 115 | 0 | 810 | 0 | 11 | 25215 |
+| `python-boot` | 2 | 1173.68 | 97.4% | 5 | 0 | 8821 | 262 | 0 | 1089 | 0 | 22 | 5070 |
+| `python-boot` | 4 | 1245.33 | 98.3% | 5 | 0 | 10471 | 316 | 0 | 1157 | 0 | 41 | 6070 |
+| `python-boot` | 8 | 1274.23 | 98.9% | 5 | 0 | 13615 | 352 | 0 | 1267 | 0 | 86 | 8050 |
 
 ### Work-Stealing Balance (`skew`)
 
@@ -177,95 +174,95 @@ side-by-side comparison with Linux MSHV, Windows WHP, and macOS HVF, see
 |---:|---:|---:|---:|---:|---:|
 | 1 | 100% | 100% | 100.0% | 1.00x | 1.00x |
 | 2 | 89% | 50% | 50.0% | 1.12x | 1.91x |
-| 4 | 84% | 26% | 25.0% | 1.19x | 3.74x |
-| 8 | 42% | 13% | 12.5% | 2.18x | 6.50x |
+| 4 | 84% | 26% | 25.0% | 1.19x | 3.72x |
+| 8 | 42% | 13% | 12.5% | 2.18x | 6.33x |
 
 ### `PausedMachine` Live Move & Cold-Boot Lifecycle Breakdown
 
 | Suite | vCPUs | Startup (ms) | Capture p50 (ms) | Resume In-Place p50 (ms) | Restore Cold p50 (ms) | Move In-Place p50 / p99 (ms) | Meta (KiB) | Sparse Img (KiB) | Sparse Scratch (KiB) | Total (KiB) | Sparse Ratio |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `idle-step` | 1 | 9.33 | - | - | - | - | - | - | - | - | - |
-| `idle-step` | 2 | 22.95 | - | - | - | - | - | - | - | - | - |
-| `idle-step` | 4 | 27.12 | - | - | - | - | - | - | - | - | - |
-| `idle-step` | 8 | 36.99 | - | - | - | - | - | - | - | - | - |
-| `move` | 2 | 22.31 | 24.350 | 8.719 | 14.215 | 23.979 / 30.043 | 32.8 | 1228.2 | 6412.3 | 7673.4 | 4.27x (76.6% saved) |
-| `move` | 4 | 27.82 | 25.712 | 9.352 | 14.953 | 22.855 / 31.841 | 57.0 | 1284.2 | 6852.3 | 8193.6 | 4.00x (75.0% saved) |
-| `move` | 8 | 35.94 | 26.483 | 10.899 | 16.573 | 24.713 / 32.106 | 105.4 | 1392.4 | 7688.3 | 9186.1 | 3.57x (72.0% saved) |
-| `python-boot` | 1 | 249.68 | - | - | - | - | - | - | - | - | - |
-| `python-boot` | 2 | 274.77 | 117.238 | 56.400 | 63.453 | 107.965 / 107.965 | 32.9 | 1236.2 | 55184.5 | 56453.6 | 4.64x (78.5% saved) |
-| `python-boot` | 4 | 280.63 | 119.890 | 57.999 | 63.583 | 101.630 / 101.630 | 57.2 | 1292.2 | 55392.5 | 56741.9 | 4.62x (78.4% saved) |
-| `python-boot` | 8 | 281.18 | 119.210 | 58.778 | 65.358 | 102.625 / 102.625 | 105.5 | 1340.3 | 55720.5 | 57166.2 | 4.59x (78.2% saved) |
+| `idle-step` | 1 | 10.06 | - | - | - | - | - | - | - | - | - |
+| `idle-step` | 2 | 24.64 | - | - | - | - | - | - | - | - | - |
+| `idle-step` | 4 | 30.25 | - | - | - | - | - | - | - | - | - |
+| `idle-step` | 8 | 40.78 | - | - | - | - | - | - | - | - | - |
+| `move` | 2 | 24.51 | 18.737 | 3.563 | 9.246 | 22.695 / 25.078 | 32.8 | 1244.2 | 6424.3 | 7701.4 | 4.25x (76.5% saved) |
+| `move` | 4 | 28.96 | 20.438 | 3.867 | 9.835 | 23.346 / 26.041 | 57.0 | 1300.2 | 6832.3 | 8189.6 | 4.00x (75.0% saved) |
+| `move` | 8 | 39.34 | 21.015 | 4.662 | 10.314 | 25.491 / 30.165 | 105.4 | 1408.4 | 7704.3 | 9218.1 | 3.55x (71.9% saved) |
+| `python-boot` | 1 | 197.11 | - | - | - | - | - | - | - | - | - |
+| `python-boot` | 2 | 232.22 | 76.773 | 18.023 | 24.487 | 108.102 / 108.102 | 32.9 | 1256.2 | 56508.5 | 57797.6 | 4.54x (78.0% saved) |
+| `python-boot` | 4 | 239.41 | 77.861 | 19.345 | 26.515 | 99.636 / 99.636 | 57.2 | 1312.2 | 56680.6 | 58050.0 | 4.52x (77.9% saved) |
+| `python-boot` | 8 | 249.89 | 79.990 | 19.856 | 24.982 | 99.674 / 99.674 | 105.5 | 1360.3 | 56968.6 | 58434.3 | 4.49x (77.7% saved) |
 
 ### Hyperlight SMP Per-Port Exit, MSI, & Dormant-AP Telemetry
 
 | Suite | vCPUs | VM Exits | VirtqNotify | Halt | SendIpi | ParkVcpu | Kick EINTR | Scalar OUT | Signal MSIs | Coalesced IPIs | Dormant AP Epochs |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `compute` | 2 | 48 | 0 | 8 | 24 | 16 | 0 | 24 | 24 | 0 | 0 |
-| `compute` | 4 | 152 | 0 | 8 | 78 | 66 | 0 | 74 | 102 | 0 | 0 |
-| `compute` | 8 | 275 | 0 | 8 | 143 | 124 | 0 | 132 | 353 | 0 | 0 |
-| `skew` | 2 | 133 | 0 | 8 | 93 | 32 | 0 | 40 | 93 | 0 | 0 |
-| `skew` | 4 | 285 | 0 | 8 | 197 | 80 | 0 | 88 | 430 | 0 | 0 |
-| `skew` | 8 | 518 | 0 | 8 | 361 | 149 | 0 | 157 | 1726 | 0 | 0 |
-| `pipeline` | 2 | 2346 | 0 | 8 | 2120 | 218 | 0 | 226 | 2118 | 2 | 0 |
-| `pipeline` | 4 | 2779 | 0 | 8 | 2345 | 426 | 0 | 434 | 4159 | 9 | 0 |
-| `pipeline` | 8 | 6246 | 0 | 8 | 4178 | 2060 | 0 | 2069 | 8256 | 80 | 0 |
-| `hostio` | 2 | 2037 | 1364 | 23 | 328 | 318 | 4 | 341 | 328 | 0 | 10 |
-| `hostio` | 4 | 2249 | 1396 | 24 | 419 | 410 | 0 | 434 | 420 | 1 | 44 |
-| `hostio` | 8 | 2796 | 1288 | 23 | 745 | 740 | 0 | 763 | 771 | 11 | 99 |
-| `net` | 2 | 1252 | 1205 | 8 | 23 | 16 | 0 | 24 | 23 | 0 | 0 |
-| `net` | 4 | 1518 | 1383 | 8 | 66 | 61 | 0 | 69 | 67 | 0 | 0 |
-| `net` | 8 | 1810 | 1464 | 8 | 171 | 167 | 0 | 175 | 185 | 0 | 0 |
+| `compute` | 4 | 155 | 0 | 8 | 78 | 69 | 0 | 77 | 101 | 1 | 0 |
+| `compute` | 8 | 296 | 0 | 8 | 154 | 134 | 0 | 142 | 369 | 0 | 0 |
+| `skew` | 2 | 135 | 0 | 8 | 95 | 32 | 0 | 40 | 89 | 6 | 0 |
+| `skew` | 4 | 283 | 0 | 8 | 196 | 79 | 0 | 87 | 430 | 0 | 0 |
+| `skew` | 8 | 521 | 0 | 8 | 365 | 148 | 0 | 156 | 1666 | 0 | 0 |
+| `pipeline` | 2 | 2002 | 0 | 8 | 1760 | 234 | 0 | 242 | 1759 | 1 | 0 |
+| `pipeline` | 4 | 2538 | 0 | 8 | 2082 | 448 | 0 | 456 | 3701 | 5 | 0 |
+| `pipeline` | 8 | 5825 | 0 | 8 | 3790 | 2026 | 1 | 2034 | 7492 | 176 | 0 |
+| `hostio` | 2 | 1760 | 1435 | 24 | 154 | 147 | 0 | 171 | 154 | 0 | 14 |
+| `hostio` | 4 | 2108 | 1396 | 20 | 349 | 343 | 0 | 363 | 353 | 2 | 34 |
+| `hostio` | 8 | 2615 | 1327 | 24 | 627 | 637 | 0 | 661 | 670 | 1 | 108 |
+| `net` | 2 | 1274 | 1226 | 9 | 22 | 17 | 0 | 26 | 22 | 0 | 1 |
+| `net` | 4 | 1410 | 1319 | 9 | 44 | 38 | 0 | 47 | 45 | 0 | 0 |
+| `net` | 8 | 1733 | 1418 | 8 | 153 | 154 | 0 | 162 | 174 | 0 | 0 |
 | `idle-step` | 2 | 8 | 0 | 8 | 0 | 0 | 0 | 8 | 0 | 0 | 8 |
 | `idle-step` | 4 | 8 | 0 | 8 | 0 | 0 | 0 | 8 | 0 | 0 | 24 |
 | `idle-step` | 8 | 8 | 0 | 8 | 0 | 0 | 0 | 8 | 0 | 0 | 56 |
-| `move` | 2 | 3283 | 0 | 25 | 3206 | 52 | 0 | 77 | 3205 | 1 | 0 |
-| `move` | 4 | 2722 | 0 | 25 | 2451 | 246 | 0 | 271 | 4513 | 3 | 0 |
-| `move` | 8 | 3556 | 0 | 25 | 3093 | 438 | 0 | 463 | 6032 | 2 | 0 |
-| `python-boot` | 2 | 268 | 105 | 10 | 84 | 64 | 0 | 74 | 84 | 0 | 0 |
-| `python-boot` | 4 | 317 | 105 | 10 | 96 | 91 | 0 | 101 | 96 | 0 | 0 |
-| `python-boot` | 8 | 355 | 105 | 10 | 95 | 110 | 0 | 120 | 95 | 0 | 20 |
+| `move` | 2 | 3267 | 0 | 25 | 3181 | 60 | 1 | 85 | 3181 | 0 | 0 |
+| `move` | 4 | 2753 | 0 | 25 | 2491 | 236 | 1 | 261 | 4520 | 5 | 0 |
+| `move` | 8 | 3563 | 0 | 25 | 3098 | 440 | 0 | 465 | 6048 | 2 | 0 |
+| `python-boot` | 2 | 262 | 105 | 10 | 84 | 58 | 0 | 68 | 84 | 0 | 0 |
+| `python-boot` | 4 | 316 | 105 | 10 | 95 | 91 | 0 | 101 | 95 | 0 | 0 |
+| `python-boot` | 8 | 352 | 105 | 10 | 92 | 110 | 0 | 120 | 92 | 0 | 20 |
 
 ### Split-`pipeline` Attribution (`pipeline-exec` vs. `pipeline-pipe` vs. `pipeline`)
 
 | Suite | vCPUs | p50 (ms) | Throughput | Scale vs 1v | User+Sys CPU (ms) | Port VM Exits | SendIpi | ParkVcpu | Signal MSIs | KVM Exits | Digest |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `pipeline-exec` | 1 | 2.200 | 21740.42 execs/s | 1.00x | 17.84 | - | - | - | - | 794 | `0xbf7379622a8ac5ed` |
-| `pipeline-exec` | 2 | 7.462 | 6421.99 execs/s | 0.30x | 118.72 | 1434 | 1267 | 157 | 1267 | 5757 | `0xbf7379622a8ac5ed` |
-| `pipeline-exec` | 4 | 8.549 | 5592.94 execs/s | 0.26x | 260.22 | 2203 | 1736 | 459 | 3011 | 11230 | `0xbf7379622a8ac5ed` |
-| `pipeline-exec` | 6 | 8.598 | 5459.68 execs/s | 0.25x | 381.88 | 3341 | 2379 | 954 | 4658 | 16364 | `0xbf7379622a8ac5ed` |
-| `pipeline-exec` | 8 | 9.792 | 4874.41 execs/s | 0.22x | 500.20 | 5008 | 3087 | 1913 | 5897 | 20686 | `0xbf7379622a8ac5ed` |
-| `pipeline-pipe` | 1 | 2.846 | 5585.64 pipelines/s | 1.00x | 23.09 | - | - | - | - | 31 | `0x80805fbe82324911` |
-| `pipeline-pipe` | 2 | 2.366 | 6720.78 pipelines/s | 1.20x | 34.17 | 328 | 192 | 128 | 192 | 662 | `0x80805fbe82324911` |
-| `pipeline-pipe` | 4 | 1.799 | 8864.29 pipelines/s | 1.59x | 38.69 | 419 | 251 | 160 | 227 | 818 | `0x80805fbe82324911` |
-| `pipeline-pipe` | 6 | 1.826 | 8764.97 pipelines/s | 1.57x | 51.59 | 621 | 350 | 263 | 330 | 1204 | `0x80805fbe82324911` |
-| `pipeline-pipe` | 8 | 1.855 | 8414.40 pipelines/s | 1.51x | 62.17 | 736 | 403 | 325 | 374 | 1414 | `0x80805fbe82324911` |
-| `pipeline` | 1 | 5.641 | 2817.64 pipelines/s | 1.00x | 45.63 | - | - | - | - | 826 | `0x80805fbe82324911` |
-| `pipeline` | 2 | 11.632 | 1369.92 pipelines/s | 0.49x | 179.86 | 2377 | 2122 | 247 | 2122 | 8435 | `0x80805fbe82324911` |
-| `pipeline` | 4 | 11.465 | 1369.04 pipelines/s | 0.49x | 338.17 | 2931 | 2441 | 482 | 4227 | 14657 | `0x80805fbe82324911` |
-| `pipeline` | 6 | 12.473 | 1142.03 pipelines/s | 0.41x | 567.85 | 4539 | 3346 | 1185 | 6534 | 21832 | `0x80805fbe82324911` |
-| `pipeline` | 8 | 13.733 | 1094.43 pipelines/s | 0.39x | 712.51 | 6570 | 4271 | 2291 | 8615 | 28547 | `0x80805fbe82324911` |
+| `pipeline-exec` | 1 | 2.183 | 21823.74 execs/s | 1.00x | 17.79 | - | - | - | - | 794 | `0xbf7379622a8ac5ed` |
+| `pipeline-exec` | 2 | 6.536 | 7344.42 execs/s | 0.34x | 103.75 | 1026 | 906 | 111 | 905 | 4367 | `0xbf7379622a8ac5ed` |
+| `pipeline-exec` | 4 | 7.267 | 6637.67 execs/s | 0.30x | 218.07 | 1898 | 1468 | 422 | 2435 | 9289 | `0xbf7379622a8ac5ed` |
+| `pipeline-exec` | 6 | 8.195 | 5845.79 execs/s | 0.27x | 353.24 | 3154 | 2143 | 1003 | 4107 | 14511 | `0xbf7379622a8ac5ed` |
+| `pipeline-exec` | 8 | 8.928 | 5270.74 execs/s | 0.24x | 468.48 | 4541 | 2722 | 1811 | 5254 | 18519 | `0xbf7379622a8ac5ed` |
+| `pipeline-pipe` | 1 | 2.860 | 5355.22 pipelines/s | 1.00x | 24.09 | - | - | - | - | 32 | `0x80805fbe82324911` |
+| `pipeline-pipe` | 2 | 2.434 | 6591.63 pipelines/s | 1.23x | 35.10 | 334 | 196 | 130 | 196 | 661 | `0x80805fbe82324911` |
+| `pipeline-pipe` | 4 | 1.841 | 8659.05 pipelines/s | 1.62x | 41.33 | 451 | 261 | 182 | 239 | 926 | `0x80805fbe82324911` |
+| `pipeline-pipe` | 6 | 1.760 | 8804.65 pipelines/s | 1.64x | 52.95 | 574 | 332 | 234 | 310 | 1161 | `0x80805fbe82324911` |
+| `pipeline-pipe` | 8 | 1.828 | 8736.26 pipelines/s | 1.63x | 63.27 | 683 | 371 | 304 | 365 | 1377 | `0x80805fbe82324911` |
+| `pipeline` | 1 | 5.581 | 2852.55 pipelines/s | 1.00x | 45.06 | - | - | - | - | 821 | `0x80805fbe82324911` |
+| `pipeline` | 2 | 10.893 | 1470.15 pipelines/s | 0.52x | 166.79 | 2030 | 1778 | 244 | 1777 | 7132 | `0x80805fbe82324911` |
+| `pipeline` | 4 | 10.619 | 1502.28 pipelines/s | 0.53x | 311.23 | 2482 | 2042 | 432 | 3667 | 12772 | `0x80805fbe82324911` |
+| `pipeline` | 6 | 11.700 | 1356.90 pipelines/s | 0.48x | 474.63 | 4188 | 2989 | 1191 | 5887 | 19830 | `0x80805fbe82324911` |
+| `pipeline` | 8 | 12.946 | 1223.56 pipelines/s | 0.43x | 631.72 | 5993 | 3854 | 2131 | 7759 | 25919 | `0x80805fbe82324911` |
 
-### Opt-In Diagnostic Suites (`mem`, `futex`, `net-tcp`, `net-tcp-pingpong`, `snapshot-restore`: `c7f08785` vs. `153292cc`)
+### Opt-In Diagnostic Suites (`mem`, `futex`, `net-tcp`, `net-tcp-pingpong`, `snapshot-restore`: `153292cc` vs. `acd9b293`)
 
-| Suite | vCPUs | Before p50 (ms) | After p50 (ms) | Speedup | After Throughput | After MiB/s | Host Steps (`Before -> After`) | VirtqNotify (`Before -> After`) | KVM Exits (`c7f08785 -> 153292cc`) | Digest |
+| Suite | vCPUs | Before p50 (ms) | After p50 (ms) | Speedup | After Throughput | After MiB/s | Host Steps (`Before -> After`) | VirtqNotify (`Before -> After`) | KVM Exits (`153292cc -> acd9b293`) | Digest |
 |---|---:|---:|---:|---:|---:|---:|---|---|---|---|
-| `mem` | 1 | 31.364 | 31.061 | **1.01x** | 525528.61 pages/s | 2052.85 | 8 -> 8 | - | 276 -> 263 (-4.7%) | `0xb63c5240547d06cc` |
-| `mem` | 2 | 1.865 | 1.785 | **1.05x** | 7729643.18 pages/s | 30193.92 | 8 -> 8 | - | 142 -> 141 (-0.7%) | `0xb63c5240547d06cc` |
-| `mem` | 4 | 1.311 | 1.359 | **0.96x** | 10921633.66 pages/s | 42662.63 | 8 -> 8 | - | 478 -> 516 (+7.9%) | `0xb63c5240547d06cc` |
-| `mem` | 8 | 1.626 | 1.777 | **0.91x** | 8767183.69 pages/s | 34246.81 | 8 -> 8 | - | 1227 -> 1293 (+5.4%) | `0xb63c5240547d06cc` |
-| `futex` | 1 | 0.107 | 0.107 | **1.00x** | 4505009.84 ops/s | 0.00 | 8 -> 8 | - | 9 -> 9 (+0.0%) | `0x15cae58d05e95fde` |
-| `futex` | 2 | 25.696 | 11.476 | **2.24x** | 30145.16 ops/s | 0.00 | 8 -> 8 | - | 21466 -> 12901 (-39.9%) | `0x15cae58d05e95fde` |
-| `futex` | 4 | 24.340 | 22.544 | **1.08x** | 21201.43 ops/s | 0.00 | 8 -> 8 | - | 24277 -> 22493 (-7.3%) | `0x15cae58d05e95fde` |
-| `futex` | 8 | 26.370 | 27.384 | **0.96x** | 18468.75 ops/s | 0.00 | 8 -> 8 | - | 28998 -> 28802 (-0.7%) | `0x15cae58d05e95fde` |
-| `net-tcp` | 1 | 1.998 | 1.964 | **1.02x** | 127413.34 frames/s | 248.85 | 175 -> 170 | - | 342 -> 338 (-1.2%) | `0x5c7811fa3f1f9a43` |
-| `net-tcp` | 2 | 3.440 | 3.205 | **1.07x** | 78303.78 frames/s | 152.94 | 20 -> 23 | 628 -> 517 (-17.7%) | 1439 -> 1302 (-9.5%) | `0x5c7811fa3f1f9a43` |
-| `net-tcp` | 4 | 3.645 | 3.518 | **1.04x** | 71688.96 frames/s | 140.02 | 19 -> 22 | 1009 -> 943 (-6.5%) | 1869 -> 1835 (-1.8%) | `0x5c7811fa3f1f9a43` |
-| `net-tcp` | 8 | 5.253 | 4.796 | **1.10x** | 52502.82 frames/s | 102.54 | 12 -> 14 | 1991 -> 2078 (+4.4%) | 3200 -> 3370 (+5.3%) | `0x5c7811fa3f1f9a43` |
-| `net-tcp-pingpong` | 1 | 16.051 | 13.603 | **1.18x** | 18823.95 frames/s | 36.77 | 2096 -> 2095 | - | 4194 -> 4182 (-0.3%) | `0x5c7811fa3f1f9a43` |
-| `net-tcp-pingpong` | 2 | 20.130 | 18.902 | **1.06x** | 13896.20 frames/s | 27.14 | 192 -> 230 | 2256 -> 868 (-61.5%) | 13896 -> 12660 (-8.9%) | `0x5c7811fa3f1f9a43` |
-| `net-tcp-pingpong` | 4 | 13.243 | 13.239 | **1.00x** | 18964.03 frames/s | 37.04 | 45 -> 79 | 2432 -> 1538 (-36.8%) | 12182 -> 11609 (-4.7%) | `0x5c7811fa3f1f9a43` |
-| `net-tcp-pingpong` | 8 | 15.848 | 16.830 | **0.94x** | 15138.35 frames/s | 29.57 | 166 -> 165 | 2780 -> 2576 (-7.3%) | 13947 -> 14326 (+2.7%) | `0x5c7811fa3f1f9a43` |
-| `snapshot-restore` | 1 | 1.219 | 1.350 | **0.90x** | 132.49 restores/s | 0.00 | 8 -> 8 | - | 449 -> 436 (-2.9%) | `0x600d5afecafe0001` |
+| `mem` | 1 | 31.061 | 31.227 | **0.99x** | 524688.53 pages/s | 2049.56 | 8 -> 8 | - | 263 -> 260 (-1.1%) | `0xb63c5240547d06cc` |
+| `mem` | 2 | 1.785 | 2.073 | **0.86x** | 7203485.89 pages/s | 28138.62 | 8 -> 8 | - | 141 -> 167 (+18.4%) | `0xb63c5240547d06cc` |
+| `mem` | 4 | 1.359 | 1.828 | **0.74x** | 8471323.90 pages/s | 33091.11 | 8 -> 8 | - | 516 -> 446 (-13.6%) | `0xb63c5240547d06cc` |
+| `mem` | 8 | 1.777 | 1.740 | **1.02x** | 7448904.29 pages/s | 29097.28 | 8 -> 8 | - | 1293 -> 1358 (+5.0%) | `0xb63c5240547d06cc` |
+| `futex` | 1 | 0.107 | 0.108 | **1.00x** | 4358272.10 ops/s | 0.00 | 8 -> 8 | - | 9 -> 9 (+0.0%) | `0x15cae58d05e95fde` |
+| `futex` | 2 | 11.476 | 1.151 | **9.97x** | 217606.62 ops/s | 0.00 | 8 -> 8 | - | 12901 -> 1612 (-87.5%) | `0x15cae58d05e95fde` |
+| `futex` | 4 | 22.544 | 23.897 | **0.94x** | 21433.21 ops/s | 0.00 | 8 -> 8 | - | 22493 -> 22815 (+1.4%) | `0x15cae58d05e95fde` |
+| `futex` | 8 | 27.384 | 28.170 | **0.97x** | 17949.92 ops/s | 0.00 | 8 -> 8 | - | 28802 -> 28004 (-2.8%) | `0x15cae58d05e95fde` |
+| `net-tcp` | 1 | 1.964 | 2.135 | **0.92x** | 118672.74 frames/s | 231.78 | 170 -> 176 | - | 338 -> 340 (+0.6%) | `0x5c7811fa3f1f9a43` |
+| `net-tcp` | 2 | 3.205 | 3.240 | **0.99x** | 80588.39 frames/s | 157.40 | 23 -> 27 | 517 -> 509 (-1.5%) | 1302 -> 1240 (-4.8%) | `0x5c7811fa3f1f9a43` |
+| `net-tcp` | 4 | 3.518 | 3.791 | **0.93x** | 65785.02 frames/s | 128.49 | 22 -> 23 | 943 -> 975 (+3.4%) | 1835 -> 1900 (+3.5%) | `0x5c7811fa3f1f9a43` |
+| `net-tcp` | 8 | 4.796 | 4.782 | **1.00x** | 49965.47 frames/s | 97.59 | 14 -> 13 | 2078 -> 1752 (-15.7%) | 3370 -> 3211 (-4.7%) | `0x5c7811fa3f1f9a43` |
+| `net-tcp-pingpong` | 1 | 13.603 | 16.297 | **0.83x** | 16518.27 frames/s | 32.26 | 2095 -> 2096 | - | 4182 -> 4180 (-0.0%) | `0x5c7811fa3f1f9a43` |
+| `net-tcp-pingpong` | 2 | 18.902 | 16.841 | **1.12x** | 15294.33 frames/s | 29.87 | 230 -> 235 | 868 -> 816 (-6.0%) | 12660 -> 11867 (-6.3%) | `0x5c7811fa3f1f9a43` |
+| `net-tcp-pingpong` | 4 | 13.239 | 12.786 | **1.04x** | 19660.68 frames/s | 38.40 | 79 -> 60 | 1538 -> 1423 (-7.5%) | 11609 -> 11394 (-1.9%) | `0x5c7811fa3f1f9a43` |
+| `net-tcp-pingpong` | 8 | 16.830 | 15.922 | **1.06x** | 15908.38 frames/s | 31.07 | 165 -> 135 | 2576 -> 2507 (-2.7%) | 14326 -> 14073 (-1.8%) | `0x5c7811fa3f1f9a43` |
+| `snapshot-restore` | 1 | 1.350 | 1.388 | **0.97x** | 133.69 restores/s | 0.00 | 8 -> 8 | - | 436 -> 436 (+0.0%) | `0x600d5afecafe0001` |
 
 ---
 
@@ -275,50 +272,50 @@ side-by-side comparison with Linux MSHV, Windows WHP, and macOS HVF, see
 
 | Suite | vCPUs | Before p50 (ms) | After p50 (ms) | Speedup | Before Throughput | After Throughput | KVM Exits Delta | Host CPU Delta |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `compute` | 1 | 101.223 | 98.094 | **1.03x** | 425.88 Mops/s | 438.58 Mops/s | 883 -> 846 (-4.2%) | 810.93 -> 787.43 ms (-2.9%) |
-| `compute` | 2 | 52.948 | 50.675 | **1.04x** | 815.22 Mops/s | 851.85 Mops/s | 955 -> 912 (-4.5%) | 820.15 -> 789.69 ms (-3.7%) |
-| `compute` | 4 | 27.656 | 25.514 | **1.08x** | 1557.21 Mops/s | 1686.06 Mops/s | 1322 -> 1148 (-13.2%) | 833.29 -> 787.15 ms (-5.5%) |
-| `compute` | 8 | 19.898 | 16.685 | **1.19x** | 2160.22 Mops/s | 2575.62 Mops/s | 2512 -> 1942 (-22.7%) | 1003.42 -> 897.81 ms (-10.5%) |
-| `skew` | 1 | 217.173 | 210.907 | **1.03x** | 433.02 Mops/s | 445.24 Mops/s | 1863 -> 1708 (-8.3%) | 1738.05 -> 1690.38 ms (-2.7%) |
-| `skew` | 2 | 194.042 | 110.487 | **1.76x** | 483.95 Mops/s | 850.22 Mops/s | 3496 -> 2032 (-41.9%) | 3105.43 -> 1693.75 ms (-45.5%) |
-| `skew` | 4 | 182.514 | 56.506 | **3.23x** | 515.14 Mops/s | 1664.60 Mops/s | 4214 -> 2899 (-31.2%) | 3121.00 -> 1701.58 ms (-45.5%) |
-| `skew` | 8 | 99.046 | 32.345 | **3.06x** | 942.75 Mops/s | 2896.17 Mops/s | 7425 -> 6006 (-19.1%) | 2684.45 -> 1974.73 ms (-26.4%) |
-| `pipeline` | 1 | 11.221 | 5.652 | **1.99x** | 1419.88 pipelines/s | 2821.10 pipelines/s | 878 -> 823 (-6.3%) | 90.31 -> 45.57 ms (-49.5%) |
-| `pipeline` | 2 | 65.457 | 11.697 | **5.60x** | 238.56 pipelines/s | 1358.78 pipelines/s | 15913 -> 8365 (-47.4%) | 938.47 -> 181.44 ms (-80.7%) |
-| `pipeline` | 4 | 103.220 | 10.993 | **9.39x** | 155.16 pipelines/s | 1446.69 pipelines/s | 26851 -> 14426 (-46.3%) | 2853.24 -> 321.11 ms (-88.7%) |
-| `pipeline` | 8 | 163.107 | 13.330 | **12.24x** | 97.21 pipelines/s | 1193.23 pipelines/s | 62144 -> 27322 (-56.0%) | 7549.01 -> 649.52 ms (-91.4%) |
-| `hostio` | 1 | 12.097 | 5.033 | **2.40x** | 5266.24 ops/s | 12694.26 ops/s | 1593 -> 1578 (-0.9%) | 87.15 -> 40.51 ms (-53.5%) |
-| `hostio` | 2 | 60.023 | 4.351 | **13.79x** | 1069.02 ops/s | 14559.85 ops/s | 13741 -> 2780 (-79.8%) | 683.95 -> 64.66 ms (-90.5%) |
-| `hostio` | 4 | 65.890 | 3.274 | **20.13x** | 962.19 ops/s | 18732.12 ops/s | 23135 -> 3148 (-86.4%) | 1104.33 -> 77.52 ms (-93.0%) |
-| `hostio` | 8 | 102.648 | 3.482 | **29.48x** | 625.98 ops/s | 18075.36 ops/s | 38295 -> 4424 (-88.4%) | 2673.90 -> 115.29 ms (-95.7%) |
-| `net` | 1 | 6.971 | 4.904 | **1.42x** | 8914.22 dgrams/s | 12519.49 dgrams/s | 2096 -> 1086 (-48.2%) | 62.49 -> 51.48 ms (-17.6%) |
-| `net` | 2 | 53.109 | 2.114 | **25.12x** | 1113.38 dgrams/s | 28526.21 dgrams/s | 10496 -> 1310 (-87.5%) | 688.07 -> 36.23 ms (-94.7%) |
-| `net` | 4 | 53.806 | 1.857 | **28.97x** | 1192.09 dgrams/s | 30235.69 dgrams/s | 14722 -> 1672 (-88.6%) | 928.95 -> 49.88 ms (-94.6%) |
-| `net` | 8 | 72.460 | 2.398 | **30.22x** | 862.08 dgrams/s | 25110.98 dgrams/s | 16806 -> 2238 (-86.7%) | 1832.39 -> 80.89 ms (-95.6%) |
-| `idle-step` | 1 | 0.030 | 0.020 | **1.51x** | 30626.70 steps/s | 41291.39 steps/s | 16 -> 8 (-50.0%) | 0.41 -> 0.33 ms (-19.1%) |
-| `idle-step` | 2 | 0.298 | 0.027 | **10.91x** | 3045.86 steps/s | 33618.95 steps/s | 56 -> 8 (-85.7%) | 4.05 -> 0.41 ms (-89.8%) |
-| `idle-step` | 4 | 0.521 | 0.028 | **18.62x** | 1829.56 steps/s | 30713.71 steps/s | 137 -> 8 (-94.2%) | 9.76 -> 0.49 ms (-95.0%) |
-| `idle-step` | 8 | 1.211 | 0.030 | **40.86x** | 805.16 steps/s | 27885.64 steps/s | 310 -> 9 (-97.1%) | 31.39 -> 0.60 ms (-98.1%) |
-| `move` | 2 | 39.412 | 33.183 | **1.19x** | 25.92 moves/s | 30.84 moves/s | 28343 -> 15458 (-45.5%) | 1029.32 -> 753.92 ms (-26.8%) |
-| `move` | 4 | 41.617 | 35.025 | **1.19x** | 24.59 moves/s | 30.10 moves/s | 31447 -> 19334 (-38.5%) | 1404.22 -> 919.95 ms (-34.5%) |
-| `move` | 8 | 44.543 | 37.370 | **1.19x** | 23.96 moves/s | 27.57 moves/s | 38317 -> 27043 (-29.4%) | 2854.78 -> 1517.36 ms (-46.8%) |
-| `python-boot` | 1 | 353.388 | 249.680 | **1.42x** | 2.62 boots/s | 3.82 boots/s | 88870 -> 26728 (-69.9%) | 1855.69 -> 1256.61 ms (-32.3%) |
-| `python-boot` | 2 | 497.810 | 274.768 | **1.81x** | 1.95 boots/s | 3.51 boots/s | 91518 -> 8972 (-90.2%) | 2538.09 -> 1386.15 ms (-45.4%) |
-| `python-boot` | 4 | 494.668 | 280.631 | **1.76x** | 1.95 boots/s | 3.40 boots/s | 91997 -> 10594 (-88.5%) | 2550.48 -> 1445.62 ms (-43.3%) |
-| `python-boot` | 8 | 498.811 | 281.185 | **1.77x** | 1.94 boots/s | 3.37 boots/s | 92722 -> 13722 (-85.2%) | 2599.20 -> 1472.86 ms (-43.3%) |
+| `compute` | 1 | 101.223 | 97.921 | **1.03x** | 425.88 Mops/s | 440.68 Mops/s | 883 -> 793 (-10.2%) | 810.93 -> 783.50 ms (-3.4%) |
+| `compute` | 2 | 52.948 | 51.352 | **1.03x** | 815.22 Mops/s | 840.33 Mops/s | 955 -> 924 (-3.2%) | 820.15 -> 798.62 ms (-2.6%) |
+| `compute` | 4 | 27.656 | 25.749 | **1.07x** | 1557.21 Mops/s | 1662.53 Mops/s | 1322 -> 1160 (-12.3%) | 833.29 -> 789.77 ms (-5.2%) |
+| `compute` | 8 | 19.898 | 16.843 | **1.18x** | 2160.22 Mops/s | 2568.01 Mops/s | 2512 -> 2075 (-17.4%) | 1003.42 -> 896.50 ms (-10.7%) |
+| `skew` | 1 | 217.173 | 211.209 | **1.03x** | 433.02 Mops/s | 444.73 Mops/s | 1863 -> 1719 (-7.7%) | 1738.05 -> 1692.23 ms (-2.6%) |
+| `skew` | 2 | 194.042 | 110.963 | **1.75x** | 483.95 Mops/s | 848.07 Mops/s | 3496 -> 1998 (-42.8%) | 3105.43 -> 1695.99 ms (-45.4%) |
+| `skew` | 4 | 182.514 | 56.678 | **3.22x** | 515.14 Mops/s | 1655.24 Mops/s | 4214 -> 2879 (-31.7%) | 3121.00 -> 1714.49 ms (-45.1%) |
+| `skew` | 8 | 99.046 | 32.214 | **3.07x** | 942.75 Mops/s | 2814.30 Mops/s | 7425 -> 7197 (-3.1%) | 2684.45 -> 1990.14 ms (-25.9%) |
+| `pipeline` | 1 | 11.221 | 5.716 | **1.96x** | 1419.88 pipelines/s | 2773.33 pipelines/s | 878 -> 823 (-6.3%) | 90.31 -> 46.36 ms (-48.7%) |
+| `pipeline` | 2 | 65.457 | 10.871 | **6.02x** | 238.56 pipelines/s | 1459.06 pipelines/s | 15913 -> 7091 (-55.4%) | 938.47 -> 168.26 ms (-82.1%) |
+| `pipeline` | 4 | 103.220 | 10.433 | **9.89x** | 155.16 pipelines/s | 1509.75 pipelines/s | 26851 -> 12965 (-51.7%) | 2853.24 -> 310.30 ms (-89.1%) |
+| `pipeline` | 8 | 163.107 | 12.741 | **12.80x** | 97.21 pipelines/s | 1241.46 pipelines/s | 62144 -> 25109 (-59.6%) | 7549.01 -> 618.49 ms (-91.8%) |
+| `hostio` | 1 | 12.097 | 5.323 | **2.27x** | 5266.24 ops/s | 11957.43 ops/s | 1593 -> 1575 (-1.1%) | 87.15 -> 42.99 ms (-50.7%) |
+| `hostio` | 2 | 60.023 | 3.859 | **15.55x** | 1069.02 ops/s | 16747.15 ops/s | 13741 -> 2158 (-84.3%) | 683.95 -> 57.89 ms (-91.5%) |
+| `hostio` | 4 | 65.890 | 3.131 | **21.05x** | 962.19 ops/s | 18823.86 ops/s | 23135 -> 2885 (-87.5%) | 1104.33 -> 78.57 ms (-92.9%) |
+| `hostio` | 8 | 102.648 | 3.419 | **30.02x** | 625.98 ops/s | 18617.41 ops/s | 38295 -> 4066 (-89.4%) | 2673.90 -> 110.49 ms (-95.9%) |
+| `net` | 1 | 6.971 | 6.247 | **1.12x** | 8914.22 dgrams/s | 10057.59 dgrams/s | 2096 -> 1091 (-47.9%) | 62.49 -> 61.14 ms (-2.2%) |
+| `net` | 2 | 53.109 | 2.279 | **23.30x** | 1113.38 dgrams/s | 24190.30 dgrams/s | 10496 -> 1340 (-87.2%) | 688.07 -> 41.62 ms (-94.0%) |
+| `net` | 4 | 53.806 | 1.929 | **27.89x** | 1192.09 dgrams/s | 28617.89 dgrams/s | 14722 -> 1537 (-89.6%) | 928.95 -> 48.91 ms (-94.7%) |
+| `net` | 8 | 72.460 | 2.452 | **29.55x** | 862.08 dgrams/s | 25751.95 dgrams/s | 16806 -> 2128 (-87.3%) | 1832.39 -> 77.41 ms (-95.8%) |
+| `idle-step` | 1 | 0.030 | 0.020 | **1.55x** | 30626.70 steps/s | 46032.57 steps/s | 16 -> 8 (-50.0%) | 0.41 -> 0.31 ms (-25.7%) |
+| `idle-step` | 2 | 0.298 | 0.027 | **11.01x** | 3045.86 steps/s | 33970.13 steps/s | 56 -> 8 (-85.7%) | 4.05 -> 0.41 ms (-89.8%) |
+| `idle-step` | 4 | 0.521 | 0.028 | **18.49x** | 1829.56 steps/s | 32528.52 steps/s | 137 -> 8 (-94.2%) | 9.76 -> 0.48 ms (-95.1%) |
+| `idle-step` | 8 | 1.211 | 0.031 | **39.10x** | 805.16 steps/s | 27171.05 steps/s | 310 -> 8 (-97.4%) | 31.39 -> 0.65 ms (-97.9%) |
+| `move` | 2 | 39.412 | 23.931 | **1.65x** | 25.92 moves/s | 41.10 moves/s | 28343 -> 15390 (-45.7%) | 1029.32 -> 582.05 ms (-43.5%) |
+| `move` | 4 | 41.617 | 25.556 | **1.63x** | 24.59 moves/s | 38.44 moves/s | 31447 -> 19479 (-38.1%) | 1404.22 -> 748.42 ms (-46.7%) |
+| `move` | 8 | 44.543 | 27.187 | **1.64x** | 23.96 moves/s | 36.10 moves/s | 38317 -> 27822 (-27.4%) | 2854.78 -> 1699.81 ms (-40.5%) |
+| `python-boot` | 1 | 353.388 | 197.108 | **1.79x** | 2.62 boots/s | 4.81 boots/s | 88870 -> 26495 (-70.2%) | 1855.69 -> 993.89 ms (-46.4%) |
+| `python-boot` | 2 | 497.810 | 232.224 | **2.14x** | 1.95 boots/s | 4.15 boots/s | 91518 -> 8821 (-90.4%) | 2538.09 -> 1173.68 ms (-53.8%) |
+| `python-boot` | 4 | 494.668 | 239.406 | **2.07x** | 1.95 boots/s | 3.95 boots/s | 91997 -> 10471 (-88.6%) | 2550.48 -> 1245.33 ms (-51.2%) |
+| `python-boot` | 8 | 498.811 | 249.889 | **2.00x** | 1.94 boots/s | 3.88 boots/s | 92722 -> 13615 (-85.3%) | 2599.20 -> 1274.23 ms (-51.0%) |
 
 ### `PausedMachine` & Cold-Boot Lifecycle Deltas
 
 | Suite | vCPUs | Startup Delta | Capture p50 Delta | Resume In-Place Delta | Restore Cold Delta | Move In-Place Delta | Sparse Payload Delta |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `idle-step` | 1 | 17.85 -> 9.33 ms (-47.7%) | - | - | - | - | - |
-| `idle-step` | 2 | 30.98 -> 22.95 ms (-25.9%) | - | - | - | - | - |
-| `idle-step` | 4 | 32.20 -> 27.12 ms (-15.8%) | - | - | - | - | - |
-| `idle-step` | 8 | 34.87 -> 36.99 ms (+6.1%) | - | - | - | - | - |
-| `move` | 2 | 30.00 -> 22.31 ms (-25.6%) | 29.56 -> 24.35 ms (-17.6%) | 10.03 -> 8.72 ms (-13.1%) | 16.18 -> 14.21 ms (-12.2%) | 29.26 -> 23.98 ms (-18.0%) | 7638347 -> 7857524 (+2.9%) |
-| `move` | 4 | 31.79 -> 27.82 ms (-12.5%) | 30.78 -> 25.71 ms (-16.5%) | 10.89 -> 9.35 ms (-14.1%) | 17.22 -> 14.95 ms (-13.2%) | 30.62 -> 22.85 ms (-25.4%) | 8064563 -> 8390227 (+4.0%) |
-| `move` | 8 | 35.71 -> 35.94 ms (+0.7%) | 31.88 -> 26.48 ms (-16.9%) | 11.83 -> 10.90 ms (-7.9%) | 18.28 -> 16.57 ms (-9.3%) | 30.54 -> 24.71 ms (-19.1%) | 8904664 -> 9406567 (+5.6%) |
-| `python-boot` | 1 | 353.39 -> 249.68 ms (-29.3%) | - | - | - | - | - |
-| `python-boot` | 2 | 497.81 -> 274.77 ms (-44.8%) | 193.78 -> 117.24 ms (-39.5%) | 116.21 -> 56.40 ms (-51.5%) | 214.69 -> 63.45 ms (-70.4%) | 245.65 -> 107.96 ms (-56.0%) | 50326989 -> 57808483 (+14.9%) |
-| `python-boot` | 4 | 494.67 -> 280.63 ms (-43.3%) | 194.23 -> 119.89 ms (-38.3%) | 116.75 -> 58.00 ms (-50.3%) | 216.89 -> 63.58 ms (-70.7%) | 246.65 -> 101.63 ms (-58.8%) | 50589462 -> 58103719 (+14.9%) |
-| `python-boot` | 8 | 498.81 -> 281.18 ms (-43.6%) | 195.41 -> 119.21 ms (-39.0%) | 117.50 -> 58.78 ms (-50.0%) | 215.37 -> 65.36 ms (-69.7%) | 250.35 -> 102.63 ms (-59.0%) | 51036163 -> 58538238 (+14.7%) |
+| `idle-step` | 1 | 17.85 -> 10.06 ms (-43.6%) | - | - | - | - | - |
+| `idle-step` | 2 | 30.98 -> 24.64 ms (-20.5%) | - | - | - | - | - |
+| `idle-step` | 4 | 32.20 -> 30.25 ms (-6.1%) | - | - | - | - | - |
+| `idle-step` | 8 | 34.87 -> 40.78 ms (+17.0%) | - | - | - | - | - |
+| `move` | 2 | 30.00 -> 24.51 ms (-18.3%) | 29.56 -> 18.74 ms (-36.6%) | 10.03 -> 3.56 ms (-64.5%) | 16.18 -> 9.25 ms (-42.9%) | 29.26 -> 22.70 ms (-22.4%) | 7638347 -> 7886208 (+3.2%) |
+| `move` | 4 | 31.79 -> 28.96 ms (-8.9%) | 30.78 -> 20.44 ms (-33.6%) | 10.89 -> 3.87 ms (-64.5%) | 17.22 -> 9.83 ms (-42.9%) | 30.62 -> 23.35 ms (-23.8%) | 8064563 -> 8386157 (+4.0%) |
+| `move` | 8 | 35.71 -> 39.34 ms (+10.2%) | 31.88 -> 21.02 ms (-34.1%) | 11.83 -> 4.66 ms (-60.6%) | 18.28 -> 10.31 ms (-43.6%) | 30.54 -> 25.49 ms (-16.5%) | 8904664 -> 9439303 (+6.0%) |
+| `python-boot` | 1 | 353.39 -> 197.11 ms (-44.2%) | - | - | - | - | - |
+| `python-boot` | 2 | 497.81 -> 232.22 ms (-53.4%) | 193.78 -> 76.77 ms (-60.4%) | 116.21 -> 18.02 ms (-84.5%) | 214.69 -> 24.49 ms (-88.6%) | 245.65 -> 108.10 ms (-56.0%) | 50326989 -> 59184709 (+17.6%) |
+| `python-boot` | 4 | 494.67 -> 239.41 ms (-51.6%) | 194.23 -> 77.86 ms (-59.9%) | 116.75 -> 19.34 ms (-83.4%) | 216.89 -> 26.51 ms (-87.8%) | 246.65 -> 99.64 ms (-59.6%) | 50589462 -> 59443190 (+17.5%) |
+| `python-boot` | 8 | 498.81 -> 249.89 ms (-49.9%) | 195.41 -> 79.99 ms (-59.1%) | 117.50 -> 19.86 ms (-83.1%) | 215.37 -> 24.98 ms (-88.4%) | 250.35 -> 99.67 ms (-60.2%) | 51036163 -> 59836725 (+17.2%) |
